@@ -139,6 +139,8 @@ class Planner2 {
   /** Build search: parts switched on, objective (damage only), last result and the build it started from. */
   optParts = $state({ oaths: true, oath_points: true, sigils: true, tree: true, stat_priorities: true })
   optObjective = $state<OptObjective2>('dps_boss')
+  /** Oath points the search may place (null: the points spent in the save's oath). */
+  optBudget = $state<number | null>(null)
   optimized = $state<Optimize2 | null>(null)
   optimizedFor = $state('')
   optimizing = $state(false)
@@ -728,7 +730,8 @@ class Planner2 {
     this.optimizeError = null
     const build = this.buildInput(true)
     try {
-      const opts = { ...$state.snapshot(this.optParts), objective: this.optObjective, lang: i18n.language.game }
+      const budget = this.optBudget != null && Number.isFinite(this.optBudget) && this.optBudget > 0 ? Math.round(this.optBudget) : null
+      const opts = { ...$state.snapshot(this.optParts), objective: this.optObjective, oath_budget: budget, lang: i18n.language.game }
       this.optimized = await api2.optimize(c.save, build, opts)
       this.optimizedFor = JSON.stringify(build)
     } catch (e) {

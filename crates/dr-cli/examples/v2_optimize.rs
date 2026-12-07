@@ -13,7 +13,9 @@ fn main() -> anyhow::Result<()> {
     let gd = GameData2::load(&root, &lang)?;
     let mut p = Planner2::new(&gd);
     p.open(save.as_ref())?;
-    let o = p.optimize(&Default::default(), &OptimizeOpts { objective, ..Default::default() })?;
+    // OATH_BUDGET=<n>: oath points the search may place (default: the points spent in the save).
+    let oath_budget = std::env::var("OATH_BUDGET").ok().and_then(|v| v.parse().ok());
+    let o = p.optimize(&Default::default(), &OptimizeOpts { objective, oath_budget, ..Default::default() })?;
     println!("{:?}: current {:.0}; {} evaluations{} in {:.0} ms", o.objective, o.baseline_value, o.evaluated, if o.truncated { " (capped)" } else { "" }, o.elapsed_ms);
     for (i, r) in o.results.iter().enumerate() {
         println!("\n{}. {} [{} / {} / {}] {:.0} ({:+.1} %)", i + 1, r.label, r.stance_name, r.weapon, r.oath_name, r.value, r.delta_pct);

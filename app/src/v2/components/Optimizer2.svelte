@@ -166,6 +166,12 @@
           <label title={t(`v2.opt.partTitle.${p}`, {}, '')}><input type="checkbox" bind:checked={planner2.optParts[p]} /> {t(`v2.opt.part.${p}`, {}, p)}</label>
         {/each}
       </div>
+      <label class="obj" title={t('v2.opt.budgetTitle')}>
+        <span class="label">{t('v2.opt.budget')}</span>
+        <input class="field budget" type="number" min="1" max="60" step="1" placeholder={t('v2.opt.budgetSave')}
+          value={planner2.optBudget ?? ''}
+          oninput={(e) => { const v = (e.currentTarget as HTMLInputElement).value; planner2.optBudget = v === '' ? null : Number(v) }} />
+      </label>
       <button class="btn search" disabled={planner2.optimizing || !planner2.character} onclick={() => planner2.optimize()}>
         {planner2.optimizing ? t('v2.opt.searching', { s: elapsed.toFixed(1) }) : t('v2.opt.search')}
       </button>
@@ -253,6 +259,9 @@
     display: flex;
     align-items: center;
     gap: 6px;
+  }
+  .budget {
+    width: 7em;
   }
   .obj .label {
     font-size: 10px;
