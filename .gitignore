@@ -26,3 +26,5 @@ node_modules
 *.sav
 *.log
 .DS_Store
+/tools/extract/cue4parse/bin/
+/tools/extract/cue4parse/obj/
