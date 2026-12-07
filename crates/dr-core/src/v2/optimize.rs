@@ -486,7 +486,11 @@ impl<'g> Planner2<'g> {
 
         let stat_priorities = if opts.stat_priorities { self.stat_priorities(&base, opts.objective)? } else { Vec::new() };
         let mut assumptions = vec![
-            format!("Oath point budget: {budget} (the points spent in the current oath, unless set)"),
+            match opts.oath_budget {
+                None => format!("Oath point budget: {budget} (the points spent in the current oath)"),
+                Some(b) if b >= 100 => "Oath point budget: the full tree (every node that adds damage gets its points)".into(),
+                Some(b) => format!("Oath point budget: {b}"),
+            },
             "Oath points are placed one at a time where they add the most damage (row thresholds and requirements kept); choice nodes try each option".into(),
             "Gear fixed; another stance needs a weapon you own (hotbar, bag or stash): the one that deals the most with the build as it is".into(),
             "Main tree: each choice node takes its best option, the others fixed, until nothing improves; other nodes unchanged".into(),

@@ -831,7 +831,11 @@ mod tests {
                 ch.name, ch.level, d.max_health, ch.health, d.max_energy, ch.energy, st.dps.total, st.dps.total_boss
             );
             assert!(st.dps.total > 0.0 && st.dps.total_boss >= st.dps.total);
-            assert!(!st.dps.attacks.is_empty() && !st.dps.sigils.is_empty());
+            assert!(!st.dps.attacks.is_empty());
+            // A new character has no sigil until its oath tree reaches the sigil row.
+            if ch.sigil_kills.values().any(|&k| k > 0) {
+                assert!(!st.dps.sigils.is_empty());
+            }
             // Saved in town with full bars: the save's energy is the max energy, its health the max health
             // (within the fitted level bonus).
             if ch.energy > 0.9 * d.max_energy {

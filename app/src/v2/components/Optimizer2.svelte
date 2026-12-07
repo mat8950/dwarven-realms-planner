@@ -168,9 +168,14 @@
       </div>
       <label class="obj" title={t('v2.opt.budgetTitle')}>
         <span class="label">{t('v2.opt.budget')}</span>
-        <input class="field budget" type="number" min="1" max="60" step="1" placeholder={t('v2.opt.budgetSave')}
-          value={planner2.optBudget ?? ''}
-          oninput={(e) => { const v = (e.currentTarget as HTMLInputElement).value; planner2.optBudget = v === '' ? null : Number(v) }} />
+        <select class="field" bind:value={planner2.optHorizon}>
+          <option value="full">{t('v2.opt.horizon.full')}</option>
+          <option value="custom">{t('v2.opt.horizon.custom')}</option>
+          <option value="save">{t('v2.opt.horizon.save')}</option>
+        </select>
+        {#if planner2.optHorizon === 'custom'}
+          <input class="field budget" type="number" min="1" max="99" step="1" bind:value={planner2.optBudget} />
+        {/if}
       </label>
       <button class="btn search" disabled={planner2.optimizing || !planner2.character} onclick={() => planner2.optimize()}>
         {planner2.optimizing ? t('v2.opt.searching', { s: elapsed.toFixed(1) }) : t('v2.opt.search')}
