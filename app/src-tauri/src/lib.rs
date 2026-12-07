@@ -20,11 +20,28 @@ use dr_core::history::{self, Snapshot};
 use dr_core::inventory::Container;
 use dr_core::session;
 use dr_core::planner::{BuildInput, Candidate, CharacterView, Impact, Planner, Probe, SaveEntry, StatsView, default_save_dir, list_saves};
+use dr_core::v2::optimize::{Optimize2, OptimizeOpts};
+use dr_core::v2::planner::{BuildInput2, Candidate2, CharacterView2, Container2, Impact2, Probe2, StatsView2};
+use dr_core::v2::{Catalog2, GameData2, Planner2};
 use serde::Serialize;
 
 type Reply<T> = Sender<Result<T, String>>;
 
+/// Requests of the oath generation (data FORMAT 4), served by the native v2 engine.
+enum Req2 {
+    /// Catalog in a language (None: the loaded one); switches the worker's planner to it.
+    Catalog(Option<String>, Reply<Catalog2>),
+    Open(String, Reply<CharacterView2>),
+    /// Stats of a build; opens `save` first if it is not the loaded one.
+    Compute(String, BuildInput2, Reply<StatsView2>),
+    Analyze(String, BuildInput2, Vec<Probe2>, Reply<Vec<Impact2>>),
+    Inventory(String, Reply<Vec<Container2>>),
+    EvaluateItems(String, BuildInput2, Vec<Candidate2>, Reply<Vec<Impact2>>),
+    Optimize(String, BuildInput2, OptimizeOpts, Reply<Optimize2>),
+}
+
 enum Req {
+    V2(Req2),
     Catalog(Reply<Catalog>),
     Saves(Reply<Vec<SaveEntry>>),
     Open(String, Reply<CharacterView>),
@@ -91,23 +108,164 @@ fn load_language(name: &str, lang: &str, cache: &mut HashMap<String, &'static Ga
     Ok((catalog, planner))
 }
 
+/// Whether the data in use is of the oath generation (FORMAT 4): the v2 engine serves it, the v1 one cannot.
+fn root_is_v2() -> bool {
+    gamesetup::data_root().is_some_and(|r| dr_core::v2::is_v2(&r))
+}
+
+/// Generation 2 game data per language, shared by both workers (read-only once loaded, and leaked: the
+/// planners borrow it for the whole run). Cleared when the data is extracted again.
+static V2_DATA: Mutex<Option<HashMap<String, &'static GameData2>>> = Mutex::new(None);
+
+fn v2_data(name: &str, lang: &str) -> Result<&'static GameData2, String> {
+    let mut cache = V2_DATA.lock().map_err(|e| e.to_string())?;
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if let Some(gd) = cache.get(lang) {
+        return Ok(gd);
+    }
+    let t = Instant::now();
+    let root = gamesetup::data_root().ok_or(NO_DATA)?;
+    let gd: &'static GameData2 = Box::leak(Box::new(GameData2::load(&root, lang).map_err(err)?));
+    debuglog::info(name, &format!("v2 game data ({lang}) loaded in {:.0} ms (build {}, root {})", ms(t), gd.build, root.display()));
+    cache.insert(lang.to_string(), gd);
+    Ok(gd)
+}
+
+/// A worker's v2 side: catalog and planner of one language, and the save the planner holds.
+struct V2 {
+    lang: String,
+    catalog: Catalog2,
+    planner: Planner2<'static>,
+    opened: String,
+}
+
+impl V2 {
+    /// The state in `lang` (None: the current one, else French like v1), loaded on first use.
+    fn get<'a>(name: &str, v2: &'a mut Option<V2>, lang: Option<&str>) -> Result<&'a mut V2, String> {
+        let want = lang.map(str::to_string).or_else(|| v2.as_ref().map(|s| s.lang.clone())).unwrap_or_else(|| "fr".into());
+        if v2.as_ref().is_none_or(|s| s.lang != want) {
+            let gd = v2_data(name, &want)?;
+            *v2 = Some(V2 { lang: want, catalog: Catalog2::build(gd), planner: Planner2::new(gd), opened: String::new() });
+        }
+        Ok(v2.as_mut().expect("set above"))
+    }
+
+    /// The planner with `save` loaded (opened again only when another save is loaded).
+    fn planner<'a>(name: &str, v2: &'a mut Option<V2>, save: &str) -> Result<&'a mut Planner2<'static>, String> {
+        let s = V2::get(name, v2, None)?;
+        if s.opened != save {
+            s.planner.open(save.as_ref()).map_err(err)?;
+            s.opened = save.to_string();
+        }
+        Ok(&mut s.planner)
+    }
+}
+
+fn handle_v2(name: &str, v2: &mut Option<V2>, req: Req2) {
+    if !root_is_v2() {
+        let no = || "the data in use is not of the oath generation (FORMAT 4)".to_string();
+        // Each reply channel has its own type: one send per arm.
+        match req {
+            Req2::Catalog(_, r) => drop(r.send(Err(no()))),
+            Req2::Open(_, r) => drop(r.send(Err(no()))),
+            Req2::Compute(_, _, r) => drop(r.send(Err(no()))),
+            Req2::Analyze(_, _, _, r) => drop(r.send(Err(no()))),
+            Req2::Inventory(_, r) => drop(r.send(Err(no()))),
+            Req2::EvaluateItems(_, _, _, r) => drop(r.send(Err(no()))),
+            Req2::Optimize(_, _, _, r) => drop(r.send(Err(no()))),
+        }
+        return;
+    }
+    match req {
+        Req2::Catalog(lang, r) => {
+            let res = guarded(name, "v2 catalog", || V2::get(name, v2, lang.as_deref()).map(|s| s.catalog.clone()));
+            let _ = r.send(res);
+        }
+        Req2::Open(path, r) => {
+            let t = Instant::now();
+            let res = guarded(name, &format!("v2 open {path}"), || {
+                let s = V2::get(name, v2, None)?;
+                let c = s.planner.open(path.as_ref()).map_err(err)?;
+                s.opened = path.clone();
+                Ok(c)
+            });
+            if let Ok(c) = &res {
+                debuglog::info(name, &format!("opened {} lvl {} ({}) in {:.0} ms: {path}", c.name, c.level, c.race, ms(t)));
+            }
+            let _ = r.send(res);
+        }
+        Req2::Compute(save, b, r) => {
+            let res = guarded(name, "v2 compute", || V2::planner(name, v2, &save)?.compute(&b).map_err(err));
+            if let Ok(s) = &res
+                && s.elapsed_ms > 200.0
+            {
+                debuglog::info(name, &format!("v2 compute {:.0} ms", s.elapsed_ms));
+            }
+            let _ = r.send(res);
+        }
+        Req2::Analyze(save, b, probes, r) => {
+            let t = Instant::now();
+            let n = probes.len();
+            let res = guarded(name, "v2 analyze", || V2::planner(name, v2, &save)?.analyze(&b, &probes).map_err(err));
+            if res.is_ok() {
+                debuglog::info(name, &format!("v2: analyzed {n} stats in {:.0} ms", ms(t)));
+            }
+            let _ = r.send(res);
+        }
+        Req2::Inventory(path, r) => {
+            let res = guarded(name, &format!("v2 inventory {path}"), || V2::get(name, v2, None)?.planner.inventory(path.as_ref()).map_err(err));
+            let _ = r.send(res);
+        }
+        Req2::EvaluateItems(save, b, items, r) => {
+            let t = Instant::now();
+            let n = items.len();
+            let res = guarded(name, "v2 evaluate items", || V2::planner(name, v2, &save)?.evaluate_items(&b, &items).map_err(err));
+            if res.is_ok() {
+                debuglog::info(name, &format!("v2: evaluated {n} items in {:.0} ms", ms(t)));
+            }
+            let _ = r.send(res);
+        }
+        Req2::Optimize(save, b, opts, r) => {
+            let res = guarded(name, "v2 optimize", || {
+                // Names of the results in the asked language (the state of another language is loaded first).
+                if let Some(lang) = opts.lang.as_deref() {
+                    V2::get(name, v2, Some(lang))?;
+                }
+                V2::planner(name, v2, &save)?.optimize(&b, &opts).map_err(err)
+            });
+            if let Ok(o) = &res {
+                debuglog::info(name, &format!("v2: optimized ({} builds measured{}) in {:.0} ms", o.evaluated, if o.truncated { ", capped" } else { "" }, o.elapsed_ms));
+            }
+            let _ = r.send(res);
+        }
+    }
+}
+
 fn spawn_worker(name: &'static str) -> Sender<Req> {
     let (tx, rx) = channel::<Req>();
     thread::spawn(move || {
         let mut cache = HashMap::new();
         let mut lang = "fr".to_string();
-        let (mut catalog, mut planner) = match load_language(name, &lang, &mut cache) {
-            Ok((c, p)) => (Some(c), Some(p)),
-            Err(e) => {
-                debuglog::error(name, &format!("loading game data failed: {e}"));
-                (None, None)
+        // Data of the oath generation has no v1 tables: only the v2 side (loaded on first use) serves it.
+        let (mut catalog, mut planner) = if root_is_v2() {
+            debuglog::info(name, "generation 2 data (FORMAT 4): the v1 engine is not loaded");
+            (None, None)
+        } else {
+            match load_language(name, &lang, &mut cache) {
+                Ok((c, p)) => (Some(c), Some(p)),
+                Err(e) => {
+                    debuglog::error(name, &format!("loading game data failed: {e}"));
+                    (None, None)
+                }
             }
         };
+        let mut v2: Option<V2> = None;
         let missing = || NO_DATA.to_string();
         let mut opened = String::new();
         let mut seen = HashMap::new();
         for req in rx {
             match req {
+                Req::V2(r) => handle_v2(name, &mut v2, r),
                 Req::Catalog(r) => {
                     let _ = r.send(catalog.clone().ok_or_else(missing));
                 }
@@ -201,13 +359,23 @@ fn spawn_worker(name: &'static str) -> Sender<Req> {
                 Req::Reload(r) => {
                     // New data: the cached languages are from the previous extraction.
                     cache.clear();
-                    let res = guarded(name, "reload game data", || load_language(name, &lang, &mut cache));
-                    let reply = res.map(|(c, p)| {
-                        catalog = Some(c);
-                        planner = Some(p);
-                        opened.clear();
-                        seen.clear();
-                    });
+                    v2 = None;
+                    if let Ok(mut c) = V2_DATA.lock() {
+                        *c = None;
+                    }
+                    opened.clear();
+                    seen.clear();
+                    // The new data may be of the other generation: the v2 side loads on its first request.
+                    let reply = if root_is_v2() {
+                        catalog = None;
+                        planner = None;
+                        Ok(())
+                    } else {
+                        guarded(name, "reload game data", || load_language(name, &lang, &mut cache)).map(|(c, p)| {
+                            catalog = Some(c);
+                            planner = Some(p);
+                        })
+                    };
                     let _ = r.send(reply);
                 }
                 Req::HistoryCapture(r) => {
@@ -382,6 +550,55 @@ async fn evaluate_items(w: tauri::State<'_, Worker>, save: String, build: BuildI
     send(&w.1, |r| Req::EvaluateItems(save, build, items, r))
 }
 
+/// Game generation of the data in use: 2 for the oath generation (data FORMAT 4, native v2 engine), else 1.
+#[tauri::command]
+fn generation() -> u8 {
+    if root_is_v2() { 2 } else { 1 }
+}
+
+#[tauri::command]
+async fn v2_catalog(w: tauri::State<'_, Worker>, lang: Option<String>) -> Result<Catalog2, String> {
+    // The analysis worker keeps its language: its results do not depend on it.
+    send(&w.0, |r| Req::V2(Req2::Catalog(lang, r)))
+}
+
+/// Oath-generation saves of the save folder, most recent first.
+#[tauri::command]
+async fn v2_saves() -> Result<Vec<SaveEntry>, String> {
+    tauri::async_runtime::spawn_blocking(|| guarded("app", "v2 list saves", || dr_core::v2::planner::list_saves(&default_save_dir()).map_err(err))).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn v2_open_save(w: tauri::State<'_, Worker>, path: String) -> Result<CharacterView2, String> {
+    send(&w.0, |r| Req::V2(Req2::Open(path, r)))
+}
+
+#[tauri::command]
+async fn v2_compute(w: tauri::State<'_, Worker>, save: String, build: BuildInput2) -> Result<StatsView2, String> {
+    send(&w.0, |r| Req::V2(Req2::Compute(save, build, r)))
+}
+
+#[tauri::command]
+async fn v2_analyze(w: tauri::State<'_, Worker>, save: String, build: BuildInput2, probes: Vec<Probe2>) -> Result<Vec<Impact2>, String> {
+    send(&w.1, |r| Req::V2(Req2::Analyze(save, build, probes, r)))
+}
+
+#[tauri::command]
+async fn v2_inventory(w: tauri::State<'_, Worker>, save: String) -> Result<Vec<Container2>, String> {
+    send(&w.0, |r| Req::V2(Req2::Inventory(save, r)))
+}
+
+#[tauri::command]
+async fn v2_evaluate_items(w: tauri::State<'_, Worker>, save: String, build: BuildInput2, items: Vec<Candidate2>) -> Result<Vec<Impact2>, String> {
+    send(&w.1, |r| Req::V2(Req2::EvaluateItems(save, build, items, r)))
+}
+
+/// Build search (stance, oath, points, sigils, tree choices; gear fixed). Long: on the analysis worker.
+#[tauri::command]
+async fn v2_optimize(w: tauri::State<'_, Worker>, save: String, build: BuildInput2, opts: Option<OptimizeOpts>) -> Result<Optimize2, String> {
+    send(&w.1, |r| Req::V2(Req2::Optimize(save, build, opts.unwrap_or_default(), r)))
+}
+
 /// Extracts the game data from the installation in use, then reloads both workers on it.
 #[tauri::command]
 async fn extract(app: tauri::AppHandle, w: tauri::State<'_, Worker>) -> Result<String, String> {
@@ -433,6 +650,18 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_opener::init())
+        // Debug builds (`tauri dev`) say so in the window title: the release has the same window class, so a window rule
+        // of the developer's desktop can tell them apart by the title.
+        .setup(|_app| {
+            #[cfg(debug_assertions)]
+            {
+                use tauri::Manager;
+                if let Some(w) = _app.get_webview_window("main") {
+                    let _ = w.set_title("Dwarven Realms Planner [dev]");
+                }
+            }
+            Ok(())
+        })
         .register_uri_scheme_protocol("drassets", |_ctx, request| gamesetup::serve_asset(request))
         .manage(Worker(Mutex::new(spawn_worker("main")), Mutex::new(spawn_worker("analysis"))))
         .invoke_handler(tauri::generate_handler![
@@ -456,6 +685,15 @@ pub fn run() {
             extract,
             inventory,
             evaluate_items,
+            generation,
+            v2_catalog,
+            v2_saves,
+            v2_open_save,
+            v2_compute,
+            v2_analyze,
+            v2_inventory,
+            v2_evaluate_items,
+            v2_optimize,
             gamesetup::setup_status,
             gamesetup::set_game_dir,
             gamesetup::set_save_dir,

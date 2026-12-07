@@ -36,12 +36,14 @@ export const abilityOfMod = (tag: string) => (ABILITY_MOD.test(tag) ? tag.split(
 const viaProtocol = inTauri && !import.meta.env.DEV
 export const asset = (p: string | null | undefined) => (p ? (viaProtocol ? convertFileSrc(p, 'drassets') : '/' + p) : '')
 
-/** The game's fonts (extracted with the textures), declared at run time since their URL depends on `asset`. */
-const FONTS: [family: string, file: string, weight: string][] = [
-  ['Cormorant Unicase', 'CormorantUnicase-Bold', '700'],
-  ['Mason', 'MasonSanAltBol', '700'],
-  ['Petrona', 'Petrona-VariableFont_wght', '100 900'],
-  ['Alegreya Sans', 'AlegreyaSans-Bold', '700'],
+/** The game's fonts (extracted with the textures), declared at run time since their URL depends on `asset`.
+ *  Each family lists its files in order: the oath generation (FORMAT 4) dropped MasonSanAltBol and
+ *  AlegreyaSans-Bold, so the labels fall back to Alegreya SC and the UI text to Lato. */
+const FONTS: [family: string, files: string[], weight: string][] = [
+  ['Cormorant Unicase', ['CormorantUnicase-Bold'], '700'],
+  ['Mason', ['MasonSanAltBol', 'AlegreyaSC_Bold'], '700'],
+  ['Petrona', ['Petrona-VariableFont_wght'], '100 900'],
+  ['Alegreya Sans', ['AlegreyaSans-Bold', 'Lato_Bold'], '700'],
 ]
 
 /** (Re)declares the game fonts: again after an extraction, so that fonts missing before load. */
@@ -52,5 +54,6 @@ export function loadFonts() {
     el.id = 'game-fonts'
     document.head.appendChild(el)
   }
-  el.textContent = FONTS.map(([family, file, weight]) => `@font-face { font-family: '${family}'; src: url('${asset(`fonts/${file}.ttf`)}') format('truetype'); font-weight: ${weight}; }`).join('\n')
+  // A missing file of a `src` list makes the browser try the next one.
+  el.textContent = FONTS.map(([family, files, weight]) => `@font-face { font-family: '${family}'; src: ${files.map((f) => `url('${asset(`fonts/${f}.ttf`)}') format('truetype')`).join(', ')}; font-weight: ${weight}; }`).join('\n')
 }

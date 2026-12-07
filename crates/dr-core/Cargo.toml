@@ -11,3 +11,5 @@ dirs = "7"
 serde.workspace = true
 serde_json.workspace = true
 uesave = "=0.6.2"
+# The oath-generation saves (build 27085696, UE 5.8) need 0.7; v1 keeps 0.6.2 for the stable build.
+uesave7 = { package = "uesave", version = "=0.7.1" }

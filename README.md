@@ -8,6 +8,25 @@ Build planner for Dwarven Realms. All game data comes from the installed game
 > code, mappings or saves. The planner reads them from your own copy of the game, on your own computer.
 > You need to own the game to use it.
 
+> [!WARNING]
+> **Season 0 "Utter Chaos" has started, and this version of the planner is not finished.**
+> The season patch moved the game to Unreal Engine 5.8 and rewrote its stat code in C++ (oaths, sigils with
+> charge bars, runes and monograms, rupture cards, no more stance levels). The planner's old engine ran the
+> game's own blueprint code, which no longer exists, so version 0.3 brings a new engine written from the
+> game's data and its native code. It is a **work in progress**:
+>
+> - It works: opening a season character, the stats panel, item editing, the oath tree, sigils and their
+>   charge, cards, the elven tree, DPS by attack and sigil, and the new "Best build" search.
+> - It is approximate, and the app says where: some oath capstone effects, rune words and oathwords,
+>   Void and minion charge, Overcrit, and a few new monograms are not counted yet. Rankings that rely
+>   mostly on sigil fires should be checked in game before you rebuild a character.
+> - After each game patch, the app asks for new mappings and a new extraction ("Game data" screen).
+>   With patches coming fast this season, expect frequent app updates.
+>
+> Characters from before the season (game build 24115719) still open with the old engine.
+> Please report wrong numbers in the [issues](https://github.com/mat8950/dwarven-realms-planner/issues),
+> with the game build and the value shown in game.
+
 ## Installing
 
 The [releases](https://github.com/mat8950/dwarven-realms-planner/releases) have installers for:
@@ -154,9 +173,22 @@ Check the engine against the game from the command line:
 ## Layout
 
 - `tools/extract/extract.sh`: re-extracts everything into `data/extracted/` and `research/pseudo/`. Run it after every game patch.
+  For a game build with the new content layout (everything under `DwarvenRealms/`, build 27085696 on) it runs
+  `dr-extract game` in Docker and writes `$DR_OUT/data/` instead (default `~/.cache/dr-planner/root-<build>`, so the
+  repository's `data/` is kept; use that folder as `DR_PLANNER_ROOT`). `DR_PARTIAL=1` keeps going when the mappings
+  cannot read some tables (they are listed in `data/extracted/UNREADABLE`).
 - `tools/extract/cue4parse/`: `dr-extract`, built on CUE4Parse.
-  - `dr-extract game ...` is the app's extraction: it reads the pak directly and does what `extract.sh` and its Python
-    helpers do (same output, checked file by file).
+  - `dr-extract game ...` is the app's extraction: it reads the pak directly. For the old content layout
+    (`EasySurvivalRPG/`, up to build 24115719) it does what `extract.sh` and its Python helpers do (same output,
+    checked file by file): data FORMAT 3. For the new layout it writes data FORMAT 4: every `DT_`/`ST_` table, the
+    `DA_` data assets of `DwarvenRealms/{Data,UI,Abilities,Items}`, the string tables and `Game.locres` of every
+    language, and the blueprints FORMAT 3 exported that still exist (`BP_Character_Player`... for their class defaults),
+    under their Content path in `tables/`; `config/DefaultBalance.ini` and `DefaultGame.ini`; `skill_tree.json`
+    and `elven_tree.json` (the `DA_SkillTree` / `DA_ElvenTree` layouts: nodes with their row, position, size, kind,
+    icon and choice options, links, canvas, start, zoom); `attack_anims.json` (keyed by the tables' ObjectPath without
+    its export index, `ProjectAlpha/Content/A/B`, as v1 looks them up); the icons the tables reference and the
+    UI texture folders as webp; the fonts of `DwarvenRealms/UI/Fonts`. A table that reads as empty because its row
+    struct changed since the mappings were dumped is reported, and fails the extraction when the planner needs it.
   - `dr-extract dumper install|remove ...` installs or removes the UE4SS mappings dumper.
   - Without a subcommand it is the JSON/texture exporter `extract.sh` runs (in the `dotnet/sdk:10.0` Docker image).
   - `tools/extract/build-extractor.sh [<runtime id>]` publishes it as one self-contained file into
@@ -168,7 +200,7 @@ Check the engine against the game from the command line:
   `UI_CraftingSkillTree_S24`). Its table `DT_Skills_Crafting_S24` also holds 5 old skills the game no longer shows
   (Lucky, Mule, Very Very Lucky, Greater Mule `Luck_Inventory2`, Spirit of the Hermonyan Explorer): the app hides them.
 - `data/extracted/FORMAT`: layout version of the extracted data. The app asks for a new extraction when it is older
-  than `dr_core::setup::DATA_FORMAT`.
+  than what its content layout needs: `dr_core::setup::DATA_FORMAT` (old layout) or `DATA_FORMAT_V2` (new layout).
 - `tools/extract/ue4ss-dump/DRDump/`: UE4SS Lua mod that writes the `.usmap` mappings.
 - `data/mappings/*.usmap`: mappings for the current game build. Without them no table can be read.
 - `data/extracted/tables/`: DataTables, string tables and `.locres` files (en, fr), as JSON.

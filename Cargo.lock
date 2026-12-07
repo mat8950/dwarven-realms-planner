@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "dr-app"
-version = "0.2.3"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "dr-core",
@@ -860,7 +860,7 @@ dependencies = [
 
 [[package]]
 name = "dr-cli"
-version = "0.2.3"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "dr-core",
@@ -870,13 +870,14 @@ dependencies = [
 
 [[package]]
 name = "dr-core"
-version = "0.2.3"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "dirs",
  "serde",
  "serde_json",
- "uesave",
+ "uesave 0.6.2",
+ "uesave 0.7.1",
 ]
 
 [[package]]
@@ -4477,6 +4478,19 @@ dependencies = [
  "serde",
  "thiserror 1.0.69",
  "uuid",
+]
+
+[[package]]
+name = "uesave"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac9909553256ee99ff7ca12594fbf3b9aa47811e775b535edfaa4edf7065f620"
+dependencies = [
+ "bitflags 2.13.2",
+ "byteorder",
+ "indexmap 2.14.2",
+ "serde",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

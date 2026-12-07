@@ -342,14 +342,39 @@ pub fn game_data_root(build: &str) -> PathBuf {
     data_dir().join("game").join(safe)
 }
 
-/// Layout version of the extracted data (`data/extracted/FORMAT`, written by dr-extract and extract.sh).
+/// Layout version of the extracted data (`data/extracted/FORMAT`, written by dr-extract and extract.sh) for the
+/// game's old content layout (`EasySurvivalRPG/...`, builds up to 24115719, read by the blueprint VM).
 /// Data below it is extracted again. 2: elven_tree.json. 3: icons of the resources and rupture fortunes, and of the
 /// textures inside the exported folders.
 pub const DATA_FORMAT: u32 = 3;
 
+/// Layout version of the extracted data for the new content layout (`DwarvenRealms/...`, build 27085696 on, read
+/// by the v2 engine). 4: tables by asset name, config ini, DA_SkillTree / DA_ElvenTree layouts.
+pub const DATA_FORMAT_V2: u32 = 4;
+
 /// Layout version of the data in `root` (1 when the file is missing).
 pub fn data_format(root: &Path) -> u32 {
     fs::read_to_string(root.join("data/extracted/FORMAT")).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(1)
+}
+
+/// Whether the data in `root` comes from the game's new content layout (tables under `DwarvenRealms/`). Read from
+/// the tables rather than FORMAT, so that an older extraction of that layout is still recognised.
+pub fn new_layout(root: &Path) -> bool {
+    data_format(root) >= DATA_FORMAT_V2 || root.join("data/extracted/tables/DwarvenRealms").is_dir()
+}
+
+/// The layout version the data in `root` needs: one per generation of the game's content.
+pub fn required_format(root: &Path) -> u32 {
+    if new_layout(root) {
+        DATA_FORMAT_V2
+    } else {
+        DATA_FORMAT
+    }
+}
+
+/// Whether the data in `root` is laid out the way this version of the planner reads it (else it is extracted again).
+pub fn format_current(root: &Path) -> bool {
+    data_format(root) >= required_format(root)
 }
 
 /// Whether `root` holds a complete extraction (`BUILD` is written last).
@@ -430,6 +455,24 @@ mod tests {
         assert_eq!(vdf_value(acf, "buildid").as_deref(), Some("24115719"));
         let lib = "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"D:\\\\SteamLibrary\"\n\t}\n}\n";
         assert_eq!(vdf_pairs(lib).into_iter().filter(|(k, _)| k == "path").map(|(_, v)| v).collect::<Vec<_>>(), vec![r"D:\SteamLibrary".to_string()]);
+    }
+
+    #[test]
+    fn format_is_per_layout() {
+        let dir = std::env::temp_dir().join(format!("dr-setup-format-{}", std::process::id()));
+        let extracted = dir.join("data/extracted");
+        fs::create_dir_all(extracted.join("tables/EasySurvivalRPG")).unwrap();
+        fs::write(extracted.join("FORMAT"), "3\n").unwrap();
+        assert!(!new_layout(&dir) && format_current(&dir));
+        fs::write(extracted.join("FORMAT"), "2\n").unwrap();
+        assert!(!format_current(&dir));
+        // An old extraction of the new layout (before FORMAT 4) is extracted again.
+        fs::create_dir_all(extracted.join("tables/DwarvenRealms")).unwrap();
+        fs::write(extracted.join("FORMAT"), "3\n").unwrap();
+        assert!(new_layout(&dir) && !format_current(&dir));
+        fs::write(extracted.join("FORMAT"), "4\n").unwrap();
+        assert!(format_current(&dir));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

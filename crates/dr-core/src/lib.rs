@@ -12,5 +12,6 @@ pub mod planner;
 pub mod save;
 pub mod session;
 pub mod setup;
+pub mod v2;
 pub mod value;
 pub mod vm;

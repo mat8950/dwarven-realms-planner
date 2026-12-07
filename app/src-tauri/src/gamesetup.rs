@@ -79,8 +79,8 @@ pub fn setup_status() -> SetupStatus {
     let dumper_installed = install.as_ref().is_some_and(|g| g.dir.join("ProjectAlpha/Binaries/Win64/dr-planner-ue4ss.json").is_file());
     SetupStatus {
         installs: setup::find_installs(),
-        // Same game build, and data laid out the way this version of the planner reads it.
-        up_to_date: root.as_deref().is_some_and(|r| setup::data_format(r) >= setup::DATA_FORMAT)
+        // Same game build, and data laid out the way this version of the planner reads it (per content layout).
+        up_to_date: root.as_deref().is_some_and(setup::format_current)
             && match (&install, &data_build) {
                 (Some(g), Some(b)) => &g.build == b,
                 _ => false,

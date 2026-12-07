@@ -8,7 +8,7 @@ export const inTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in
 
 /** Tauri command, or the HTTP bridge (`cargo run --bin serve`) when running in a browser.
  *  Every call is timed; failures are journaled with the command name. */
-async function call<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
+export async function call<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   const t = performance.now()
   try {
     let out: T
@@ -29,7 +29,30 @@ async function call<T>(cmd: string, args: Record<string, unknown> = {}): Promise
   }
 }
 
+/** Game generation of the data in use: 1 (stance build, VM engine) or 2 (oath build, native v2 engine).
+ *  `?gen=1|2` in the page address forces one. An older HTTP bridge without the `generation` route is told
+ *  apart by the v1 catalog (it refuses it on oath-generation data). */
+async function generation(): Promise<1 | 2> {
+  const forced = new URLSearchParams(location.search).get('gen')
+  if (forced === '1' || forced === '2') return Number(forced) as 1 | 2
+  if (inTauri) return (await call<number>('generation')) === 2 ? 2 : 1
+  try {
+    const g = await fetch('/api/generation', { method: 'POST', body: '{}' })
+    if (g.ok) return (await g.json()) === 2 ? 2 : 1
+  } catch {
+    // Fall through to the older guess.
+  }
+  try {
+    const r = await fetch('/api/catalog', { method: 'POST', body: '{}' })
+    if (r.ok) return 1
+    return /no generation 1 data/.test(String(await r.json())) ? 2 : 1
+  } catch {
+    return 1
+  }
+}
+
 export const api = {
+  generation,
   catalog: () => call<Catalog>('catalog'),
   saves: () => call<SaveEntry[]>('saves'),
   open: (path: string) => call<CharacterView>('open_save', { path }),
