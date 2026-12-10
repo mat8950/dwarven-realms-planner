@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs UE4SS with the planner's measuring mods into the game, or removes it.
 #
-#   install.sh            copy UE4SS (from the backup) + DRLiveDump + DRDamageLog into the game
+#   install.sh            copy UE4SS (from the backup) + DRLiveDump + DRDamageLog + DRHitLog into the game
 #   install.sh --remove   save the logs to research/validation/live-<date>/, then remove UE4SS
 #
 # The game must run with the Steam launch option WINEDLLOVERRIDES="dwmapi=n,b" %command%.
@@ -23,7 +23,7 @@ fi
 if [ "${1:-}" = "--remove" ]; then
     OUT="$ROOT/research/validation/live-$(date +%Y-%m-%d)"
     mkdir -p "$OUT"
-    for f in DRDamageLog.csv DRLiveDump.json; do
+    for f in DRDamageLog.csv DRLiveDump.json DRHitLog.jsonl DRHitLog-functions.txt; do
         [ -f "$BIN/ue4ss/$f" ] && cp "$BIN/ue4ss/$f" "$OUT/" && echo "saved $OUT/$f"
     done
     # Keep an up-to-date copy for the next install, then take UE4SS out of the game.
@@ -44,11 +44,11 @@ else
     echo "No UE4SS backup in $BACKUP: set UE4SS_ZIP=<UE4SS_v*.zip>." >&2
     exit 1
 fi
-rm -f "$BIN/ue4ss/DRDamageLog.csv"
-for m in DRLiveDump DRDamageLog; do
+rm -f "$BIN/ue4ss/DRDamageLog.csv" "$BIN/ue4ss/DRHitLog.jsonl"
+for m in DRLiveDump DRDamageLog DRHitLog; do
     rm -rf "$BIN/ue4ss/Mods/$m"
     cp -r "$MODS/$m" "$BIN/ue4ss/Mods/"
 done
-printf 'Keybinds : 1\nDRDump : 0\nDRLiveDump : 1\nDRDamageLog : 1\n' > "$BIN/ue4ss/Mods/mods.txt"
-echo "UE4SS installed in $BIN with DRLiveDump and DRDamageLog."
+printf 'Keybinds : 1\nDRDump : 0\nDRLiveDump : 1\nDRDamageLog : 1\nDRHitLog : 1\n' > "$BIN/ue4ss/Mods/mods.txt"
+echo "UE4SS installed in $BIN with DRLiveDump, DRDamageLog and DRHitLog."
 echo "Launch option needed: WINEDLLOVERRIDES=\"dwmapi=n,b\" %command%"

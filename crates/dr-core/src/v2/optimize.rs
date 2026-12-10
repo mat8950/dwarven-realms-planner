@@ -12,17 +12,28 @@ use super::assumptions as A;
 use super::catalog::{stance_name, tag_name};
 use super::data::{GameData2, OathNodeRow, OathRow};
 use super::dps::{Dps2, OathView};
-use super::planner::{BuildInput2, ItemEdit, MAIN_TREE, Planner2, Probe2};
+use super::planner::{BuildInput2, Impact2, ItemEdit, MAIN_TREE, Planner2, Probe2};
+use super::rupture::{self, Defense, RuptureLimit, RuptureOpts, RuptureRow};
 use super::save::OathState;
-use super::stats::STANCE_TAGS;
+use super::stats::{CHAR, Derived, FORGED, HealthChain, MAX_HEALTH, MAX_HEALTH_PCT, MOD, STANCE_TAGS, VIGOR_PCT};
 
-/// What the search maximises: the `dps` or `dps_boss` total, as in `Impact2`.
+/// What the search maximises: the `dps` or `dps_boss` total, max or effective health (as in `Impact2`), or the
+/// highest rupture the build both survives and clears (`rupture::limits`).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Objective2 {
     #[default]
     Dps,
     DpsBoss,
+    MaxHealth,
+    EffectiveHealth,
+    MaxRupture,
+}
+
+impl Objective2 {
+    fn health(self) -> bool {
+        matches!(self, Objective2::MaxHealth | Objective2::EffectiveHealth)
+    }
 }
 
 /// Options of a search; every part can be switched off.
@@ -42,6 +53,10 @@ pub struct OptimizeOpts {
     pub stat_priorities: bool,
     /// Oath points to place; `None`: the points spent in the save's current oath.
     pub oath_budget: Option<i64>,
+    /// Outer tree points to place again (their own pool, not skill points); `None`: the save's outer nodes stay.
+    pub outer_points: Option<i64>,
+    /// What the rupture limits assume about the enemies (hit multiplier, hits to take, time to kill, Deepened).
+    pub rupture: RuptureOpts,
     pub top_n: usize,
     /// Evaluation cap: the search stops there and says so.
     pub max_evaluations: usize,
@@ -51,7 +66,7 @@ pub struct OptimizeOpts {
 
 impl Default for OptimizeOpts {
     fn default() -> Self {
-        OptimizeOpts { objective: Objective2::Dps, oaths: true, oath_points: true, sigils: true, tree: true, stat_priorities: true, oath_budget: None, top_n: 10, max_evaluations: 40_000, lang: None }
+        OptimizeOpts { objective: Objective2::Dps, oaths: true, oath_points: true, sigils: true, tree: true, stat_priorities: true, oath_budget: None, outer_points: None, rupture: RuptureOpts::default(), top_n: 10, max_evaluations: 40_000, lang: None }
     }
 }
 
@@ -93,6 +108,13 @@ pub struct OptResult2 {
     /// Objective value and its change over the current build, in %.
     pub value: f64,
     pub delta_pct: f64,
+    /// Totals of the build, whatever the objective.
+    pub dps: f64,
+    pub dps_boss: f64,
+    pub max_health: f64,
+    pub effective_health: f64,
+    /// Highest ruptures the build survives and clears, with `OptimizeOpts.rupture`.
+    pub rupture: RuptureLimit,
     /// The build to send to `compute` to see it as a what-if.
     pub build: BuildInput2,
     /// What to change, in game names.
@@ -114,6 +136,49 @@ pub struct StatPriority2 {
     pub gain_pct: f64,
 }
 
+/// A way to raise max health, measured on the current build: its gain on the totals, in %.
+#[derive(Serialize, Clone, Debug)]
+pub struct HealthLever2 {
+    /// `bulwark`, `vigor_path`, `vigor_endless`, `heartstone`, `fortitude`, `max_health_pct`, `forged`.
+    pub key: String,
+    pub tag: String,
+    pub delta: f64,
+    pub max_health_pct: f64,
+    pub effective_health_pct: f64,
+    pub dps_pct: f64,
+    /// Rupture levels it adds to the survive limit.
+    pub survive_levels: f64,
+}
+
+/// Max health of the current build, factor by factor, and the levers that raise it.
+#[derive(Serialize, Clone, Debug)]
+pub struct Health2 {
+    pub chain: HealthChain,
+    pub max_health: f64,
+    pub effective_health: f64,
+    pub armor_reduction: f64,
+    pub damage_reduction: f64,
+    pub levers: Vec<HealthLever2>,
+}
+
+/// The current build against rupture enemies: its limits and a table by rupture.
+#[derive(Serialize, Clone, Debug)]
+pub struct Rupture2 {
+    /// The options used, the time to kill filled in.
+    pub opts: RuptureOpts,
+    /// The time to kill is the one the current build takes at the save's best rupture.
+    pub calibrated: bool,
+    pub limit: RuptureLimit,
+    pub rows: Vec<RuptureRow>,
+    /// Highest rupture the save has completed (`CompletedRuptures`), 0 when none.
+    pub best: i64,
+    pub max_health: f64,
+    pub armor: f64,
+    pub damage_reduction: f64,
+    /// Damage total the time to kill uses.
+    pub dps: f64,
+}
+
 #[derive(Serialize, Clone, Debug)]
 pub struct Optimize2 {
     pub objective: Objective2,
@@ -121,6 +186,8 @@ pub struct Optimize2 {
     pub baseline: OptResult2,
     pub results: Vec<OptResult2>,
     pub stat_priorities: Vec<StatPriority2>,
+    pub health: Health2,
+    pub rupture: Rupture2,
     pub assumptions: Vec<String>,
     pub evaluated: usize,
     /// The evaluation cap stopped the search before its end.
@@ -138,19 +205,20 @@ const MAX_PASSES: usize = 3;
 struct Search<'p, 'g> {
     p: &'p Planner2<'g>,
     objective: Objective2,
+    rupture: RuptureOpts,
     evaluated: usize,
     cap: usize,
 }
 
 impl Search<'_, '_> {
-    fn dps(&mut self, b: &BuildInput2) -> Option<Dps2> {
+    fn dps(&mut self, b: &BuildInput2) -> Option<(Dps2, Derived)> {
         self.evaluated += 1;
         self.p.quick_dps(b).ok()
     }
 
     fn value(&mut self, b: &BuildInput2) -> f64 {
-        let o = self.objective;
-        self.dps(b).map(|d| pick(o, &d)).unwrap_or(f64::NEG_INFINITY)
+        let (o, gd, ro) = (self.objective, self.p.game, self.rupture.clone());
+        self.dps(b).map(|(d, h)| pick(o, gd, &ro, &d, &h)).unwrap_or(f64::NEG_INFINITY)
     }
 
     fn exhausted(&self) -> bool {
@@ -163,10 +231,28 @@ impl Search<'_, '_> {
     }
 }
 
-fn pick(o: Objective2, d: &Dps2) -> f64 {
+fn pick(o: Objective2, gd: &GameData2, ro: &RuptureOpts, d: &Dps2, h: &Derived) -> f64 {
     match o {
         Objective2::Dps => d.total,
         Objective2::DpsBoss => d.total_boss,
+        Objective2::MaxHealth => h.max_health,
+        Objective2::EffectiveHealth => h.effective_health,
+        Objective2::MaxRupture => rupture::limits(gd, &defense(d, h), ro).max,
+    }
+}
+
+/// What a build brings to a rupture: health, armor, damage reduction and its damage total.
+fn defense(d: &Dps2, h: &Derived) -> Defense {
+    Defense { max_health: h.max_health, armor: h.armor, damage_reduction: h.damage_reduction, dps: d.total }
+}
+
+/// The defense of a probed build, from the base defense and the probe's relative changes.
+fn probed(base: &Defense, i: &Impact2) -> Defense {
+    Defense {
+        max_health: base.max_health * (1.0 + i.max_health),
+        armor: base.armor * (1.0 + i.armor),
+        damage_reduction: 1.0 - (1.0 - base.damage_reduction) / (1.0 + i.damage_reduction),
+        dps: base.dps * (1.0 + i.dps),
     }
 }
 
@@ -338,6 +424,81 @@ fn tree_pass(s: &mut Search, gd: &GameData2, mut b: BuildInput2) -> BuildInput2 
     b
 }
 
+/// One outer branch: its path rows (steps 1-6, in order) and its Endless row.
+struct OuterBranch {
+    path: Vec<String>,
+    endless: Option<String>,
+}
+
+fn outer_branches(gd: &GameData2) -> Vec<OuterBranch> {
+    let mut by: BTreeMap<String, Vec<(i64, String)>> = BTreeMap::new();
+    for n in &gd.tree.nodes {
+        if let (Some(o), Some(row)) = (&n.outer, &n.row) {
+            by.entry(o.branch.clone()).or_default().push((o.step, row.clone()));
+        }
+    }
+    by.into_values()
+        .map(|mut v| {
+            v.sort();
+            let endless = v.iter().find(|(s, _)| *s >= 7).map(|(_, r)| r.clone());
+            OuterBranch { path: v.into_iter().filter(|(s, _)| *s < 7).map(|(_, r)| r).collect(), endless }
+        })
+        .collect()
+}
+
+/// Outer tree state of a build: path steps learned and Endless ranks, by branch index.
+fn with_outer(base: &BuildInput2, gd: &GameData2, branches: &[OuterBranch], state: &[(usize, i64)]) -> BuildInput2 {
+    let mut b = base.clone();
+    let mut rows: Vec<String> = b.tree.clone().unwrap_or_default().into_iter().filter(|r| gd.outer(r).is_none()).collect();
+    let ranks = b.tree_ranks.get_or_insert_with(BTreeMap::new);
+    ranks.retain(|r, _| gd.outer(r).is_none());
+    for (br, (steps, endless)) in branches.iter().zip(state) {
+        rows.extend(br.path.iter().take(*steps).cloned());
+        if let Some(e) = br.endless.as_ref().filter(|_| *endless > 0) {
+            rows.push(e.clone());
+            if *endless > 1 {
+                ranks.insert(e.clone(), *endless);
+            }
+        }
+    }
+    b.tree = Some(rows);
+    b
+}
+
+/// Places `budget` outer points where they add the most: a path step, or a batch of Endless ranks once the path
+/// is done (batches keep a large budget quick). Points that add nothing are left unplaced.
+fn outer_pass(s: &mut Search, gd: &GameData2, branches: &[OuterBranch], base: &BuildInput2, budget: i64) -> BuildInput2 {
+    let mut state: Vec<(usize, i64)> = vec![(0, 0); branches.len()];
+    let mut left = budget.max(0);
+    let mut cur = s.value(&with_outer(base, gd, branches, &state));
+    while left > 0 && !s.exhausted() {
+        let batch = (left / 20).max(1);
+        let mut best: Option<(f64, usize, i64)> = None;
+        for (i, br) in branches.iter().enumerate() {
+            let (steps, ranks) = state[i];
+            let (next, cost) = if steps < br.path.len() {
+                ((steps + 1, ranks), 1)
+            } else if br.endless.is_some() {
+                ((steps, ranks + batch), batch)
+            } else {
+                continue;
+            };
+            let mut trial = state.clone();
+            trial[i] = next;
+            let gain = (s.value(&with_outer(base, gd, branches, &trial)) - cur) / cost as f64;
+            if gain > 1e-9 && best.is_none_or(|(g, _, _)| gain > g) {
+                best = Some((gain, i, cost));
+            }
+        }
+        let Some((_, i, cost)) = best else { break };
+        let br = &branches[i];
+        state[i] = if state[i].0 < br.path.len() { (state[i].0 + 1, state[i].1) } else { (state[i].0, state[i].1 + cost) };
+        left -= cost;
+        cur = s.value(&with_outer(base, gd, branches, &state));
+    }
+    with_outer(base, gd, branches, &state)
+}
+
 /// A weapon the character owns: its row, name, stance and lines.
 struct Weapon {
     row: String,
@@ -373,7 +534,13 @@ impl<'g> Planner2<'g> {
         let weapon_name = |row: &str| gd.items.get(row).map(|i| i.name.clone()).unwrap_or_else(|| row.to_string());
         let cur_weapon = weapon_row.as_deref().map(weapon_name).unwrap_or_default();
 
-        let mut s = Search { p: self, objective: opts.objective, evaluated: 0, cap: opts.max_evaluations.max(1) };
+        let mut s = Search { p: self, objective: opts.objective, rupture: opts.rupture.clone(), evaluated: 0, cap: opts.max_evaluations.max(1) };
+        // The time to kill of the rupture limits, from the current build when the user gives none.
+        let ro = match s.dps(&base) {
+            Some((d, h)) => opts.rupture.resolve(gd, &defense(&d, &h), ch.best_rupture),
+            None => opts.rupture.resolve(gd, &Defense::default(), 0),
+        };
+        s.rupture = ro.clone();
         let baseline_value = s.value(&base);
         let mut cands: Vec<Candidate> = Vec::new();
 
@@ -448,19 +615,33 @@ impl<'g> Planner2<'g> {
             }
         }
 
-        // (d) Main tree choices on the best candidates and on the build as it is.
-        if opts.tree {
+        // (d) Main tree choices and outer points on the best candidates and on the build as it is.
+        let branches = outer_branches(gd);
+        let outer = opts.outer_points.filter(|_| !branches.is_empty());
+        if opts.tree || outer.is_some() {
             cands.sort_by(|a, b| b.value.total_cmp(&a.value));
             let mut tuned: Vec<Candidate> = Vec::new();
-            let tops: Vec<(String, BuildInput2, String)> = std::iter::once(("Main tree choices".to_string(), base.clone(), cur_weapon.clone()))
-                .chain(cands.iter().take(TREE_PASS_CANDIDATES).map(|c| (format!("{} + tree choices", c.label), c.build.clone(), c.weapon.clone())))
+            let what = match (opts.tree, outer.is_some()) {
+                (true, true) => "tree choices and outer points",
+                (true, false) => "tree choices",
+                _ => "outer points",
+            };
+            let mut first = what.to_string();
+            if let Some(f) = first.get_mut(0..1) {
+                f.make_ascii_uppercase();
+            }
+            let tops: Vec<(String, BuildInput2, String)> = std::iter::once((first, base.clone(), cur_weapon.clone()))
+                .chain(cands.iter().take(TREE_PASS_CANDIDATES).map(|c| (format!("{} + {what}", c.label), c.build.clone(), c.weapon.clone())))
                 .collect();
             for (label, b, weapon) in tops {
                 if s.exhausted() {
                     break;
                 }
-                let t = tree_pass(&mut s, gd, b.clone());
-                if t.tree != b.tree {
+                let mut t = if opts.tree { tree_pass(&mut s, gd, b.clone()) } else { b.clone() };
+                if let Some(n) = outer {
+                    t = outer_pass(&mut s, gd, &branches, &t, n);
+                }
+                if t.tree != b.tree || t.tree_ranks != b.tree_ranks {
                     tuned.push(Candidate { label, value: s.value(&t), build: t, weapon });
                 }
             }
@@ -475,26 +656,67 @@ impl<'g> Planner2<'g> {
 
         let evaluated_search = s.evaluated;
         let truncated = s.exhausted();
-        let base_dps = s.dps(&base).unwrap_or_default();
-        let ctx = Describe { gd, objective: opts.objective, base: &base, base_dps: &base_dps, baseline_value, cur_stance, cur_weapon: &cur_weapon, ch_oaths: &ch.oaths };
-        let baseline = ctx.result("Current build", &base, &base_dps, &cur_weapon);
+        let (base_dps, base_h) = s.dps(&base).unwrap_or_default();
+        let ctx = Describe { gd, objective: opts.objective, rupture: &ro, base: &base, base_dps: &base_dps, base_h: &base_h, baseline_value, cur_stance, cur_weapon: &cur_weapon, ch_oaths: &ch.oaths };
+        let baseline = ctx.result("Current build", &base, &base_dps, &base_h, &cur_weapon);
         let mut results = Vec::with_capacity(cands.len());
         for c in &cands {
-            let d = s.dps(&c.build).unwrap_or_default();
-            results.push(ctx.result(&c.label, &c.build, &d, &c.weapon));
+            let (d, h) = s.dps(&c.build).unwrap_or_default();
+            results.push(ctx.result(&c.label, &c.build, &d, &h, &c.weapon));
         }
 
-        let stat_priorities = if opts.stat_priorities { self.stat_priorities(&base, opts.objective)? } else { Vec::new() };
+        let base_def = defense(&base_dps, &base_h);
+        let stat_priorities = if opts.stat_priorities { self.stat_priorities(&base, opts.objective, &base_def, &ro)? } else { Vec::new() };
+        let limit = rupture::limits(gd, &base_def, &ro);
+        let rupture = Rupture2 {
+            rows: rupture::table(gd, &base_def, &ro, &limit),
+            limit,
+            opts: ro.clone(),
+            calibrated: opts.rupture.kill_seconds.is_none() && ch.best_rupture > 0,
+            best: ch.best_rupture,
+            max_health: base_def.max_health,
+            armor: base_def.armor,
+            damage_reduction: base_def.damage_reduction,
+            dps: base_def.dps,
+        };
+        let health = Health2 {
+            chain: base_h.health.clone(),
+            max_health: base_h.max_health,
+            effective_health: base_h.effective_health,
+            armor_reduction: base_h.armor_reduction,
+            damage_reduction: base_h.damage_reduction,
+            levers: self.health_levers(&base, &base_def, &ro)?,
+        };
         let mut assumptions = vec![
             match opts.oath_budget {
                 None => format!("Oath point budget: {budget} (the points spent in the current oath)"),
                 Some(b) if b >= 100 => "Oath point budget: the full tree (every node that adds damage gets its points)".into(),
                 Some(b) => format!("Oath point budget: {b}"),
             },
-            "Oath points are placed one at a time where they add the most damage (row thresholds and requirements kept); choice nodes try each option".into(),
+            format!(
+                "Oath points are placed one at a time where they add the most {} (row thresholds and requirements kept); choice nodes try each option",
+                match opts.objective {
+                    Objective2::MaxRupture => "rupture level",
+                    o if o.health() => "health",
+                    _ => "damage",
+                }
+            ),
             "Gear fixed; another stance needs a weapon you own (hotbar, bag or stash): the one that deals the most with the build as it is".into(),
             "Main tree: each choice node takes its best option, the others fixed, until nothing improves; other nodes unchanged".into(),
+            match outer {
+                Some(n) => format!("Outer points: {n} placed again, one path step or a batch of Endless ranks at a time where they add the most; points that add nothing stay unplaced; the core hub a branch hangs on is not checked"),
+                None => "Outer points: the save's outer nodes stay (outer points are a pool of their own, apart from skill points)".into(),
+            },
         ];
+        assumptions.push(format!(
+            "Rupture enemies from the game code (builds 27181205 to 27229859): hit 1.024^R x (2R + 4), health 1.085^R x (10R + 5) x a curve of R x EndgameHealthFactor; your armor counts at the rupture's level; a hit x {} (each enemy's own multipliers are on its blueprint, not read){}; survive = {} hits after armor and damage reduction{}; clear = one enemy of base health dead within {:.2} s at your single-target damage total{}",
+            ro.hit_mult,
+            if ro.deepened { format!(", Deepened: {} ruptures deeper and +{:.0} % damage", A::DEEPENED_LEVELS, A::DEEPENED_DAMAGE * 100.0) } else { String::new() },
+            ro.hits,
+            if ro.stoneward { format!(", Stoneward taking the first down to {:.0} % of max health", A::STONEWARD_SHARE * 100.0) } else { String::new() },
+            ro.seconds(),
+            if rupture.calibrated { format!(" (the time the current build takes at R{}, the best rupture completed)", ch.best_rupture) } else { String::new() }
+        ));
         if truncated {
             assumptions.push(format!("The search stopped at {} evaluations: other options were not tried", opts.max_evaluations));
         }
@@ -505,6 +727,8 @@ impl<'g> Planner2<'g> {
             baseline,
             results,
             stat_priorities,
+            health,
+            rupture,
             assumptions,
             evaluated: evaluated_search,
             truncated,
@@ -513,7 +737,8 @@ impl<'g> Planner2<'g> {
     }
 
     /// Gain of one typical roll of each rollable stat, best first (gear fixed).
-    fn stat_priorities(&mut self, b: &BuildInput2, objective: Objective2) -> Result<Vec<StatPriority2>> {
+    fn stat_priorities(&mut self, b: &BuildInput2, objective: Objective2, base: &Defense, ro: &RuptureOpts) -> Result<Vec<StatPriority2>> {
+        let r0 = rupture::limits(self.game, base, ro).max;
         let gd = self.game;
         let mut rolls: BTreeMap<String, f64> = BTreeMap::new();
         for a in gd.affixes.iter().filter(|a| a.rollable && !a.tag.starts_with("EasyRPG.Items.Modifiers.")) {
@@ -530,12 +755,47 @@ impl<'g> Planner2<'g> {
                 let gain = match objective {
                     Objective2::Dps => i.dps,
                     Objective2::DpsBoss => i.dps_boss,
+                    Objective2::MaxHealth => i.max_health,
+                    Objective2::EffectiveHealth => i.effective_health,
+                    Objective2::MaxRupture => (rupture::limits(gd, &probed(base, &i), ro).max - r0) / r0.max(1.0),
                 };
                 StatPriority2 { name: attr_name(gd, &i.tag), tag: i.tag, delta: i.delta, gain_pct: gain * 100.0 }
             })
             .filter(|p| p.gain_pct > 1e-6)
             .collect();
         out.sort_by(|a, b| b.gain_pct.total_cmp(&a.gain_pct));
+        Ok(out)
+    }
+
+    /// Gain of each way to raise max health (one step of it) over the build `b`, best first.
+    fn health_levers(&mut self, b: &BuildInput2, base: &Defense, ro: &RuptureOpts) -> Result<Vec<HealthLever2>> {
+        let gd = self.game;
+        let r0 = rupture::limits(gd, base, ro).survive;
+        let levers: [(&str, String, f64); 7] = [
+            ("bulwark", format!("{MOD}BulwarkPact"), 1.0),
+            ("vigor_path", VIGOR_PCT.to_string(), A::VIGOR_PATH),
+            ("vigor_endless", VIGOR_PCT.to_string(), A::VIGOR_ENDLESS_PER_RANK * 10.0),
+            ("max_health_pct", MAX_HEALTH_PCT.to_string(), 0.10),
+            ("forged", format!("{FORGED}MaxHealth"), 0.10),
+            ("heartstone", MAX_HEALTH.to_string(), A::HEARTSTONE_LARGE_HEALTH),
+            ("fortitude", format!("{CHAR}Stamina"), 10.0),
+        ];
+        let probes: Vec<Probe2> = levers.iter().map(|(_, t, v)| Probe2::Plain(t.clone(), *v)).collect();
+        let impacts = self.analyze(b, &probes)?;
+        let mut out: Vec<HealthLever2> = levers
+            .iter()
+            .zip(impacts)
+            .map(|((key, tag, delta), i)| HealthLever2 {
+                key: key.to_string(),
+                tag: tag.clone(),
+                delta: *delta,
+                max_health_pct: i.max_health * 100.0,
+                effective_health_pct: i.effective_health * 100.0,
+                dps_pct: i.dps * 100.0,
+                survive_levels: rupture::limits(gd, &probed(base, &i), ro).survive - r0,
+            })
+            .collect();
+        out.sort_by(|a, b| b.max_health_pct.total_cmp(&a.max_health_pct));
         Ok(out)
     }
 }
@@ -560,8 +820,10 @@ fn stance_label(gd: &GameData2, stance: u8) -> String {
 struct Describe<'a> {
     gd: &'a GameData2,
     objective: Objective2,
+    rupture: &'a RuptureOpts,
     base: &'a BuildInput2,
     base_dps: &'a Dps2,
+    base_h: &'a Derived,
     baseline_value: f64,
     cur_stance: u8,
     cur_weapon: &'a str,
@@ -579,12 +841,13 @@ impl Describe<'_> {
         OathView { tree, state: st }.pick("Sigil", slot).and_then(|id| self.gd.sigil(&id)).map(|s| s.name.clone())
     }
 
-    fn result(&self, label: &str, b: &BuildInput2, d: &Dps2, weapon: &str) -> OptResult2 {
+    fn result(&self, label: &str, b: &BuildInput2, d: &Dps2, h: &Derived, weapon: &str) -> OptResult2 {
         let gd = self.gd;
         let stance = b.stance.unwrap_or(self.cur_stance);
         let oath = self.oath_of(b, stance);
         let old = self.oath_of(self.base, self.cur_stance);
-        let value = pick(self.objective, d);
+        let value = pick(self.objective, gd, self.rupture, d, h);
+        let lim = rupture::limits(gd, &defense(d, h), self.rupture);
         let mut changes = Vec::new();
         if stance != self.cur_stance {
             changes.push(format!("Stance: {} -> {}", stance_label(gd, self.cur_stance), stance_label(gd, stance)));
@@ -651,9 +914,25 @@ impl Describe<'_> {
                 changes.push(format!("Tree: {} -> {}", skill_name(a), skill_name(z)));
             }
         }
+        // Outer branches: points (path steps + Endless ranks) before and after.
+        let outer_of = |b: &BuildInput2, br: &OuterBranch| -> (usize, i64) {
+            let rows: BTreeSet<&String> = b.tree.iter().flatten().collect();
+            let steps = br.path.iter().filter(|r| rows.contains(r)).count();
+            let ranks = br.endless.as_ref().filter(|e| rows.contains(e)).map(|e| b.tree_ranks.as_ref().and_then(|t| t.get(e)).copied().unwrap_or(1)).unwrap_or(0);
+            (steps, ranks)
+        };
+        for br in outer_branches(gd) {
+            let (a, z) = (outer_of(self.base, &br), outer_of(b, &br));
+            if a != z {
+                let name = br.endless.as_deref().or(br.path.first().map(String::as_str)).map(skill_name).unwrap_or_default();
+                changes.push(format!("Outer: {name}: {} -> {} points (path {}/{}, {} Endless ranks)", a.0 as i64 + a.1, z.0 as i64 + z.1, z.0, br.path.len(), z.1));
+            }
+        }
 
         let boss = self.objective == Objective2::DpsBoss;
-        let share = |dps: f64, dps_boss: f64| if value > 0.0 { 100.0 * if boss { dps_boss } else { dps } / value } else { 0.0 };
+        // The damage split is a share of the damage total, whatever the objective.
+        let total = if boss { d.total_boss } else { d.total };
+        let share = |dps: f64, dps_boss: f64| if total > 0.0 { 100.0 * if boss { dps_boss } else { dps } / total } else { 0.0 };
         let mut rotation: Vec<RotationLine2> = d
             .attacks
             .iter()
@@ -680,10 +959,26 @@ impl Describe<'_> {
         let dps_split = lines(d);
         let pick_line = |l: &DpsLine2| if boss { l.dps_boss } else { l.dps };
         let mut why = Vec::new();
+        if self.objective == Objective2::MaxRupture {
+            let was = rupture::limits(gd, &defense(self.base_dps, self.base_h), self.rupture);
+            for (name, a, z) in [("Rupture survived", was.survive, lim.survive), ("Rupture cleared", was.kill, lim.kill)] {
+                if (z - a).abs() >= 0.05 {
+                    why.push(format!("{name}: {a:.1} -> {z:.1}"));
+                }
+            }
+        }
+        if self.objective.health() || self.objective == Objective2::MaxRupture {
+            for (name, a, z) in [("Max health", self.base_h.max_health, h.max_health), ("Effective health", self.base_h.effective_health, h.effective_health)] {
+                if (z - a).abs() >= 0.5 {
+                    why.push(format!("{name}: {a:.0} -> {z:.0}"));
+                }
+            }
+        }
         let before = lines(self.base_dps);
         for l in &dps_split {
             let was = before.iter().find(|x| x.source == l.source).map(pick_line).unwrap_or(0.0);
-            if (pick_line(l) - was).abs() >= 0.01 * self.baseline_value.max(1.0) {
+            let base_total = if boss { self.base_dps.total_boss } else { self.base_dps.total };
+            if (pick_line(l) - was).abs() >= 0.01 * base_total.max(1.0) {
                 why.push(format!("{}: {:.0} -> {:.0} dps", l.source, was, pick_line(l)));
             }
         }
@@ -721,6 +1016,11 @@ impl Describe<'_> {
             secondary_sigil: tree.and_then(|t| self.sigil(t, &st, "Secondary")),
             value,
             delta_pct: if self.baseline_value > 0.0 { 100.0 * (value / self.baseline_value - 1.0) } else { 0.0 },
+            dps: d.total,
+            dps_boss: d.total_boss,
+            max_health: h.max_health,
+            effective_health: h.effective_health,
+            rupture: lim,
             build: b.clone(),
             changes,
             why,

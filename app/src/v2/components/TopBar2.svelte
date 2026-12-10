@@ -38,7 +38,7 @@
       .map(([tag, a]) => ({ tag, name: a.name }))
       .sort((a, b) => a.name.localeCompare(b.name)),
   )
-  const activeCount = $derived(Object.keys(planner2.activeStatus()).length + planner2.effects.length + Number(planner2.situation.heart_stoneskin > 0) + Number(planner2.situation.oath_mastery > 0) + Number(planner2.situation.distance !== 'neither'))
+  const activeCount = $derived(Object.keys(planner2.activeStatus()).length + planner2.effects.length + Number(planner2.situation.heart_stoneskin > 0) + Number(planner2.situation.oath_mastery > 0) + Number(planner2.situation.fellowship_vigor > 0) + Number(planner2.situation.fellowship_steadfast > 0) + Number(planner2.situation.distance !== 'neither'))
   function addEffect() {
     if (!effectTag || !Number.isFinite(effectValue)) return
     planner2.effects = [...planner2.effects.filter((e) => e.tag !== effectTag), { tag: effectTag, value: fromDisplay2(effectValue, info(effectTag)) }]
@@ -99,6 +99,8 @@
         <div class="label">{t('v2.sit.title')}</div>
         <label class="eff" title={t('v2.oath.masteryTitle')}><span>{t('v2.oath.mastery')}</span><input class="field stacks" type="number" min="0" value={planner2.situation.oath_mastery} onchange={(e) => setSituation('oath_mastery', +e.currentTarget.value)} /></label>
         <label class="eff" title={t('v2.sit.stoneskinTitle')}><span>{t('v2.sit.stoneskin')}</span><input class="field stacks" type="number" min="0" value={planner2.situation.heart_stoneskin} onchange={(e) => setSituation('heart_stoneskin', +e.currentTarget.value)} /></label>
+        <label class="eff" title={t('v2.sit.vigorTitle')}><span>{t('v2.sit.vigor')}</span><input class="field stacks" type="number" min="0" value={planner2.situation.fellowship_vigor} onchange={(e) => planner2.setFellowship('fellowship_vigor', +e.currentTarget.value)} /></label>
+        <label class="eff" title={t('v2.sit.steadfastTitle')}><span>{t('v2.sit.steadfast')}</span><input class="field stacks" type="number" min="0" value={planner2.situation.fellowship_steadfast} onchange={(e) => planner2.setFellowship('fellowship_steadfast', +e.currentTarget.value)} /></label>
         <div class="eff" title={t('v2.sit.distanceTitle')}>
           <span>{t('v2.sit.distance')}</span>
           <span class="seg3" role="radiogroup" aria-label={t('v2.sit.distance')}>
@@ -157,7 +159,7 @@
   <button class="btn" class:edited-view={planner2.appliedLabel !== null} disabled={!planner2.character} onclick={() => (planner2.view = 'optimize')} title={t('v2.opt.buttonTitle')}>
     {t('v2.opt.button')}
   </button>
-  <button class="btn" class:edited-view={planner2.tree !== null} onclick={() => (planner2.view = 'tree')} title={t('top.treeTitle')}>{t('top.tree', { n: planner2.treeSpent(), max: planner2.treeBudget() })}</button>
+  <button class="btn" class:edited-view={planner2.tree !== null} onclick={() => (planner2.view = 'tree')} title={t('top.treeTitle')}>{t('top.tree', { n: planner2.treeSpent(), max: planner2.treeBudget() })}{#if planner2.outerBudget() > 0 || planner2.outerSpent() > 0} · {t('top.outer', { n: planner2.outerSpent(), max: planner2.outerBudget() })}{/if}</button>
   <button class="btn" class:edited-view={planner2.cards !== null || planner2.elvenNodes !== null || planner2.characteristics !== null} onclick={() => (planner2.view = 'progress')} title={t('v2.top.progressTitle')}>{t('v2.top.progress')}</button>
   <button class="btn" disabled={!planner2.character} onclick={() => (planner2.view = 'inventory')} title={t('top.inventoryTitle')}>{t('top.inventory')}</button>
 

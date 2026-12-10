@@ -81,6 +81,10 @@ fn main() -> anyhow::Result<()> {
             g.dps,
             g.dps_boss
         );
+        println!("            hits a fire {:.2} (on the targets {:.2})", g.hits_per_fire, g.hits_on_targets);
+    }
+    for m in &x.minions {
+        println!("  minion    {:<24} x{:<2} scale {:.2} {:.2} attacks/s hit {:>10.0}  dps {:>10.0}  boss {:>10.0}", m.row, m.count, m.damage_scale, m.attacks_per_sec, m.hit, m.dps, m.dps_boss);
     }
     println!("  total dps {:.0}, on elites/bosses {:.0}", x.total, x.total_boss);
     // `V2_TRACE=<tag part>`: the sources of the matching attributes.

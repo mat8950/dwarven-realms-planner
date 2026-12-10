@@ -8,9 +8,12 @@ use serde::Serialize;
 use super::assumptions as A;
 use super::data::GameData2;
 
-const CHAR: &str = "EasyRPG.Attributes.Characteristics.";
-const MAX_HEALTH: &str = "EasyRPG.Attributes.Base.MaxHealth";
-const MAX_HEALTH_PCT: &str = "EasyRPG.Attributes.Base.MaxHealth%";
+pub(super) const CHAR: &str = "EasyRPG.Attributes.Characteristics.";
+pub(super) const MAX_HEALTH: &str = "EasyRPG.Attributes.Base.MaxHealth";
+pub(super) const MAX_HEALTH_PCT: &str = "EasyRPG.Attributes.Base.MaxHealth%";
+/// Draw Life's Life stacks (Buff_Life, native): the planner's own tag, a factor of its own on max health
+/// (inferred: added to the MaxHealth% sum, the Atlantia save's current health would be above its max).
+pub(super) const LIFE_STACKS_PCT: &str = "Planner.DrawLife.MaxHealth%";
 const HEALTH_REGEN: &str = "EasyRPG.Attributes.Base.HealthRegeneration";
 const HEALTH_REGEN_PCT: &str = "EasyRPG.Attributes.Base.HealthRegeneration%";
 const MAX_ENERGY: &str = "EasyRPG.Attributes.Base.MaxEnergy";
@@ -40,13 +43,13 @@ const ENDLESS_BOSS: &str = "EasyRPG.Attributes.Endless.Boss";
 const ENDLESS_SIGIL: &str = "EasyRPG.Attributes.Endless.Sigil";
 const ENDLESS_SIGIL_CRIT: &str = "EasyRPG.Attributes.Endless.SigilCrit";
 const ENDLESS_MAX_HEALTH: &str = "EasyRPG.Attributes.Endless.MaxHealth%";
-const VIGOR_PCT: &str = "EasyRPG.Attributes.Base.Vigor%";
+pub(super) const VIGOR_PCT: &str = "EasyRPG.Attributes.Base.Vigor%";
 /// The Forging (`EDRForgedStat`): `Attributes.Forged.<stat>` sums the worn items' Forged amounts.
 pub const FORGED: &str = "EasyRPG.Attributes.Forged.";
 const FORCE_NO_CRIT: &str = "EasyRPG.Attributes.GlobalModifiers.ForceNoCritChance";
 /// Written by rule 180 (DamagePercentForHighestStat); native tag of the ScholarInsight group (FORMULES 6).
 pub const SCHOLAR_INSIGHT: &str = "EasyRPG.Attributes.ScholarInsight.Damage%";
-const MOD: &str = "EasyRPG.Items.Modifiers.";
+pub(super) const MOD: &str = "EasyRPG.Items.Modifiers.";
 
 /// Monograms whose effect the rules above compute; other monograms act in combat code (or through
 /// DT_Attributes dependencies).
@@ -116,6 +119,78 @@ const CHARACTERISTICS: [(&str, &str, f64); 11] = [
     ("Luck", "EasyRPG.Attributes.DamageSystem.Damage.Arcane%", 0.01),
 ];
 
+/// Build 27229859 (0x4ddb270, CONFIRMED) changed three of them: (characteristic, target, per point).
+const CHARACTERISTICS_27229859: [(&str, &str, f64); 3] = [("Agility", CRIT_DAMAGE, 0.015), ("Stamina", MAX_HEALTH, 5.0), ("Wisdom", BOSS_PCT, 0.01)];
+
+/// The characteristic rule of this build: the 27229859 values when the data has its `DRBalanceMastery`.
+fn characteristics(gd: &GameData2) -> Vec<(&'static str, &'static str, f64)> {
+    CHARACTERISTICS
+        .iter()
+        .map(|&(c, t, v)| {
+            let new = gd.mastery.is_some().then(|| CHARACTERISTICS_27229859.iter().find(|n| n.0 == c && n.1 == t)).flatten();
+            (c, t, new.map(|n| n.2).unwrap_or(v))
+        })
+        .collect()
+}
+
+/// Heart Stoneskin level from the Fossil's damage reduction bar.
+pub const STONESKIN_LEVEL: &str = "EasyRPG.Attributes.Heart.StoneskinLevel";
+
+/// The Fossil's bars (27229859, table 0x8a28b30 read by 0x4fcdfd0, CONFIRMED): (bar, attribute it feeds, whether
+/// the level counts as is; else the level is a percent). The bars come in with the Fossil's own lines (0x4fdb200).
+const FOSSIL_BARS: [(&str, &str, bool); 16] = [
+    ("EasyRPG.Attributes.Base.Damage%", "EasyRPG.Attributes.Base.Damage%", false),
+    ("EasyRPG.Attributes.Base.Armor%", "EasyRPG.Attributes.Base.Armor%", false),
+    ("EasyRPG.Attributes.Base.MaxHealth", "EasyRPG.Attributes.Base.MaxHealth%", false),
+    ("EasyRPG.Attributes.DamageSystem.Damage.Boss%", "EasyRPG.Attributes.DamageSystem.Damage.Boss%", false),
+    ("EasyRPG.Attributes.DamageSystem.Damage.Fire%", "EasyRPG.Attributes.DamageSystem.Damage.Fire%", false),
+    ("EasyRPG.Attributes.DamageSystem.Damage.Lightning%", "EasyRPG.Attributes.DamageSystem.Damage.Lightning%", false),
+    ("EasyRPG.Attributes.DamageSystem.Damage.Arcane%", "EasyRPG.Attributes.DamageSystem.Damage.Arcane%", false),
+    ("EasyRPG.Attributes.DamageSystem.Damage.OneHanded%", "EasyRPG.Attributes.DamageSystem.Damage.OneHanded%", false),
+    ("EasyRPG.Attributes.DamageSystem.Damage.TwoHanded%", "EasyRPG.Attributes.DamageSystem.Damage.TwoHanded%", false),
+    ("EasyRPG.Attributes.DamageSystem.Damage.PoleArm%", "EasyRPG.Attributes.DamageSystem.Damage.PoleArm%", false),
+    ("EasyRPG.Attributes.DamageSystem.Damage.Spear%", "EasyRPG.Attributes.DamageSystem.Damage.Spear%", false),
+    ("EasyRPG.Attributes.DamageSystem.Damage.Archery.Damage%", "EasyRPG.Attributes.DamageSystem.Damage.Archery.Damage%", false),
+    ("EasyRPG.Attributes.DamageSystem.Damage.Magery.Damage%", "EasyRPG.Attributes.DamageSystem.Damage.Magery.Damage%", false),
+    ("EasyRPG.Attributes.DamageSystem.Damage.Fists.Damage%", "EasyRPG.Attributes.DamageSystem.Damage.Fists.Damage%", false),
+    ("EasyRPG.Attributes.DamageSystem.Damage.Scythe.Damage%", "EasyRPG.Attributes.DamageSystem.Damage.Scythe.Damage%", false),
+    ("EasyRPG.Attributes.Base.DamageReduction%", STONESKIN_LEVEL, true),
+];
+
+/// Level of a Fossil bar (0x4fdbf80): the highest n with n (n + 1) / 2 <= XP.
+pub fn fossil_level(xp: f64) -> i64 {
+    if !(xp > 0.0) {
+        return 0;
+    }
+    let mut n = (((8.0 * xp + 1.0).sqrt() - 1.0) / 2.0).floor().max(0.0) as i64;
+    while (n + 1) * (n + 2) / 2 <= xp as i64 {
+        n += 1;
+    }
+    while n > 0 && (n * (n + 1) / 2) as f64 > xp {
+        n -= 1;
+    }
+    n
+}
+
+/// What the Fossil's bars add (0x4fcdfd0): each bar's level x 0.01 to its attribute, or the level itself.
+pub fn fossil_tags(bars: &[(String, f64)]) -> Vec<(String, f64)> {
+    FOSSIL_BARS
+        .iter()
+        .filter_map(|(bar, out, flat)| {
+            let n = fossil_level(bars.iter().filter(|(t, _)| t == bar).map(|(_, x)| *x).sum());
+            (n > 0).then(|| (out.to_string(), if *flat { n as f64 } else { n as f64 * 0.01 }))
+        })
+        .collect()
+}
+
+/// Max health from the hero's level (`GetLevelHealthBonus`, 0x50f6c30, CONFIRMED): 2 a level up to 100, then 1,
+/// plus 100 for each 6 of the campaign counter (its field +0xc0, read as the best rupture completed: the chapters
+/// end every 6 ruptures, `ChapterEndRuptures`), at most 6 times.
+pub fn level_health_bonus(level: i64, campaign: i64) -> f64 {
+    let lv = if level > 100 { level + 100 } else { 2 * level };
+    (lv + 100 * (campaign / 6).clamp(0, 6)) as f64
+}
+
 pub const CHARACTERISTIC_NAMES: [&str; 6] = ["Strength", "Agility", "Stamina", "Intelligence", "Wisdom", "Luck"];
 
 /// Inputs of one computation: every source already flattened to (tag, value).
@@ -125,9 +200,12 @@ pub struct StatInput {
     pub stance: u8,
     pub tags: Vec<(String, f64)>,
     /// Mastery levels of the active oath when its tree is full (0 otherwise): drives the Paragon monogram.
+    /// (From 27229859 the Mastery's own damage and armor come in as the "oath mastery" source tags.)
     pub paragon: i64,
     /// Heart Stoneskin level (rule 3/60).
     pub heart_stoneskin: i64,
+    /// Campaign counter of the level health bonus (the best rupture completed).
+    pub campaign: i64,
 }
 
 /// The groups of DamageGroups (0x4d7a9d0, FORMULES 6) the hit formulas use.
@@ -192,6 +270,25 @@ pub struct Derived {
     pub more: f64,
     pub choice: f64,
     pub endless: f64,
+    pub health: HealthChain,
+}
+
+/// How max health is built (phase 2 rules): the flat sum, then each factor in its own product.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct HealthChain {
+    /// Base, items, tree, Fortitude, level and Paragon: the sum every factor multiplies.
+    pub flat: f64,
+    /// 1 + the MaxHealth% sum (oath, tree, items).
+    pub pct: f64,
+    /// 1 + Vigor% (the outer tree's Vigor branch).
+    pub vigor: f64,
+    /// 1.2 per Bulwark copy.
+    pub bulwark: f64,
+    pub bulwark_copies: i32,
+    /// 1 + Endless.MaxHealth%.
+    pub endless: f64,
+    /// 1 + Forged MaxHealth.
+    pub forged: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -267,7 +364,7 @@ pub fn compute(gd: &GameData2, inp: &StatInput) -> Stats2 {
     }
 
     // 0/95 AttributePoints.
-    for (c, target, per) in CHARACTERISTICS {
+    for (c, target, per) in characteristics(gd) {
         let points = g(&a, &format!("{CHAR}{c}")).max(0.0);
         add(&mut a, target, per * points);
     }
@@ -298,7 +395,12 @@ pub fn compute(gd: &GameData2, inp: &StatInput) -> Stats2 {
     mul(&mut a, ENERGY_REGEN, f);
     // 0/900 ApplyLevelHpBonus (assumed), 0/910 Paragon (nominal values): the helmet monogram's, so only with it
     // ("Once an oath's tree is complete, each of its Mastery levels gives +2% damage and +10 max health").
-    add(&mut a, MAX_HEALTH, A::LEVEL_HP_PER_LEVEL * (inp.level - 1).max(0) as f64);
+    // From 27229859 (data with `DRBalanceMastery`) the bonus is the one read in the code; older data keep the fit.
+    if gd.mastery.is_some() {
+        add(&mut a, MAX_HEALTH, level_health_bonus(inp.level, inp.campaign));
+    } else {
+        add(&mut a, MAX_HEALTH, A::LEVEL_HP_PER_LEVEL * (inp.level - 1).max(0) as f64);
+    }
     if inp.paragon > 0 && g(&a, &format!("{MOD}Paragon")) >= 0.5 {
         add(&mut a, MAX_HEALTH, A::PARAGON_HP_PER_LEVEL * inp.paragon as f64);
         add(&mut a, ENDLESS_DAMAGE, A::PARAGON_ENDLESS_PER_LEVEL * inp.paragon as f64);
@@ -330,18 +432,21 @@ pub fn compute(gd: &GameData2, inp: &StatInput) -> Stats2 {
 
     // 2/70 MaxHealth%, 2/71 Vigor% (build 27181205, 0x4dd1ae0: the outer tree's Vigor branch, "max health x
     // (1 + it), after the max health % sum"), 2/75 BulwarkPact, 2/80 HealthRegeneration%.
-    let f = 1.0 + g(&a, MAX_HEALTH_PCT);
-    mul(&mut a, MAX_HEALTH, f);
-    let f = 1.0 + g(&a, VIGOR_PCT);
-    mul(&mut a, MAX_HEALTH, f);
-    let f = 1.2f64.powi(copies(g(&a, &format!("{MOD}BulwarkPact"))));
-    mul(&mut a, MAX_HEALTH, f);
-    // Endless.MaxHealth% (Fossil health bar): an Endless bucket, so its own factor.
-    let f = 1.0 + g(&a, ENDLESS_MAX_HEALTH);
-    mul(&mut a, MAX_HEALTH, f);
-    // ForgedMaxHealth ("max health x (1 + it)"): registered (0x52bade0), its place not traced.
-    let f = 1.0 + g(&a, &format!("{FORGED}MaxHealth"));
-    mul(&mut a, MAX_HEALTH, f);
+    let bulwark_copies = copies(g(&a, &format!("{MOD}BulwarkPact")));
+    let health = HealthChain {
+        flat: g(&a, MAX_HEALTH),
+        pct: 1.0 + g(&a, MAX_HEALTH_PCT),
+        vigor: 1.0 + g(&a, VIGOR_PCT),
+        bulwark: 1.2f64.powi(bulwark_copies),
+        bulwark_copies,
+        // Endless.MaxHealth% (Fossil health bar): an Endless bucket, so its own factor.
+        endless: 1.0 + g(&a, ENDLESS_MAX_HEALTH),
+        // ForgedMaxHealth ("max health x (1 + it)"): registered (0x52bade0), its place not traced.
+        forged: 1.0 + g(&a, &format!("{FORGED}MaxHealth")),
+    };
+    for f in [health.pct, health.vigor, health.bulwark, health.endless, health.forged, 1.0 + g(&a, LIFE_STACKS_PCT)] {
+        mul(&mut a, MAX_HEALTH, f);
+    }
     let f = 1.0 + g(&a, HEALTH_REGEN_PCT);
     mul(&mut a, HEALTH_REGEN, f);
     // 2/95 Whetstone, 2/96 CritOverflow, 2/97 SigilCritOverflow.
@@ -400,8 +505,10 @@ pub fn compute(gd: &GameData2, inp: &StatInput) -> Stats2 {
     a.insert(RECOVERY_LIMIT.into(), g(&a, MAX_HEALTH) * share);
     // 3/60 HeartStoneskin.
     let dr = g(&a, DAMAGE_REDUCTION);
-    if inp.heart_stoneskin > 0 && dr < 0.5 {
-        a.insert(DAMAGE_REDUCTION.into(), 0.5 - 0.995f64.powi(inp.heart_stoneskin as i32) * (0.5 - dr));
+    // The level: the Situation's when set, else the Fossil's damage reduction bar.
+    let stoneskin = if inp.heart_stoneskin > 0 { inp.heart_stoneskin } else { g(&a, STONESKIN_LEVEL) as i64 };
+    if stoneskin > 0 && dr < 0.5 {
+        a.insert(DAMAGE_REDUCTION.into(), 0.5 - 0.995f64.powi(stoneskin.min(i32::MAX as i64) as i32) * (0.5 - dr));
     }
 
     let armor = g(&a, ARMOR);
@@ -431,6 +538,7 @@ pub fn compute(gd: &GameData2, inp: &StatInput) -> Stats2 {
         more: groups.more_attack,
         choice: groups.choice,
         endless: groups.endless,
+        health,
     };
     Stats2 { attributes: a, groups, derived }
 }
@@ -447,7 +555,7 @@ mod tests {
 
     fn run(tags: &[(&str, f64)]) -> Stats2 {
         let gd = GameData2::for_tests();
-        let inp = StatInput { level: 1, stance: 4, tags: tags.iter().map(|(t, v)| (t.to_string(), *v)).collect(), paragon: 0, heart_stoneskin: 0 };
+        let inp = StatInput { level: 1, stance: 4, tags: tags.iter().map(|(t, v)| (t.to_string(), *v)).collect(), paragon: 0, heart_stoneskin: 0, campaign: 0 };
         compute(&gd, &inp)
     }
 
@@ -469,7 +577,7 @@ mod tests {
         let c = |n: &str, v: f64| (format!("{CHAR}{n}"), v);
         let tags: Vec<(String, f64)> = vec![c("Strength", 10.0), c("Agility", 20.0), c("Stamina", 30.0), c("Intelligence", 40.0), c("Wisdom", 50.0), c("Luck", 60.0)];
         let gd = GameData2::for_tests();
-        let st = compute(&gd, &StatInput { level: 1, stance: 99, tags, paragon: 0, heart_stoneskin: 0 });
+        let st = compute(&gd, &StatInput { level: 1, stance: 99, tags, paragon: 0, heart_stoneskin: 0, campaign: 0 });
         let g = |t: &str| st.attributes.get(t).copied().unwrap_or(0.0);
         assert!(approx(g(ATTACK_PCT), 0.2));
         assert!(approx(g(ARMOR), 10.0));
@@ -504,7 +612,7 @@ mod tests {
         let mut gd = GameData2::for_tests();
         gd.stance_progression = false;
         let tags = vec![(ENERGY_REGEN.to_string(), 40.0), (DAMAGE_REDUCTION.to_string(), 0.1)];
-        let at = |stance| compute(&gd, &StatInput { level: 1, stance, tags: tags.clone(), paragon: 0, heart_stoneskin: 0 }).derived;
+        let at = |stance| compute(&gd, &StatInput { level: 1, stance, tags: tags.clone(), paragon: 0, heart_stoneskin: 0, campaign: 0 }).derived;
         assert!(approx(at(4).energy_regen, 40.0));
         assert!(approx(at(4).damage_reduction, 0.2));
         assert!(approx(at(6).damage_reduction, 0.1));
@@ -531,9 +639,24 @@ mod tests {
     #[test]
     fn paragon_needs_its_monogram() {
         let gd = GameData2::for_tests();
-        let with = |tags: Vec<(String, f64)>| compute(&gd, &StatInput { level: 1, stance: 4, tags, paragon: 5, heart_stoneskin: 0 }).derived.max_health;
+        let with = |tags: Vec<(String, f64)>| compute(&gd, &StatInput { level: 1, stance: 4, tags, paragon: 5, heart_stoneskin: 0, campaign: 0 }).derived.max_health;
         assert!(approx(with(vec![(MAX_HEALTH.into(), 100.0)]), 100.0));
         assert!(approx(with(vec![(MAX_HEALTH.into(), 100.0), (format!("{MOD}Paragon"), 1.0)]), 100.0 + 5.0 * A::PARAGON_HP_PER_LEVEL));
+    }
+
+    #[test]
+    fn fossil_bars_and_level_health() {
+        assert_eq!(fossil_level(0.0), 0);
+        assert_eq!(fossil_level(1.0), 1);
+        assert_eq!(fossil_level(2.9), 1);
+        assert_eq!(fossil_level(3.0), 2);
+        // The season save of 8 Dec: max health bar 3248 XP -> +80 %, damage reduction 11190 XP -> Stoneskin 149.
+        assert_eq!(fossil_level(3248.0), 80);
+        let t = fossil_tags(&[("EasyRPG.Attributes.Base.MaxHealth".into(), 3248.0), ("EasyRPG.Attributes.Base.DamageReduction%".into(), 11190.0)]);
+        assert_eq!(t, vec![(MAX_HEALTH_PCT.to_string(), 0.8), (STONESKIN_LEVEL.to_string(), 149.0)]);
+        assert_eq!(level_health_bonus(50, 0), 100.0);
+        assert_eq!(level_health_bonus(446, 134), 1146.0);
+        assert_eq!(level_health_bonus(446, 11), 646.0);
     }
 
     #[test]
@@ -543,7 +666,7 @@ mod tests {
         assert!(approx(st.groups.crit_damage, 0.2));
         assert!(approx(st.groups.crit_chance, 0.05));
         let gd = GameData2::for_tests();
-        let st = compute(&gd, &StatInput { level: 1, stance: 4, tags: vec![(DAMAGE_REDUCTION.into(), 0.1)], paragon: 0, heart_stoneskin: 100 });
+        let st = compute(&gd, &StatInput { level: 1, stance: 4, tags: vec![(DAMAGE_REDUCTION.into(), 0.1)], paragon: 0, heart_stoneskin: 100, campaign: 0 });
         assert!(approx(st.derived.damage_reduction, 0.5 - 0.995f64.powi(100) * 0.4));
     }
 

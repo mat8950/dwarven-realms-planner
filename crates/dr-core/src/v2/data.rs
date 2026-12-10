@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::Value as Json;
 
+use super::assumptions as A;
 use crate::catalog::asset_path;
 use crate::gamedata::fix_numbers;
 use crate::value::short_field;
@@ -131,6 +132,27 @@ pub struct RuneRow {
     pub band: String,
     pub element: String,
     pub ladder: i64,
+}
+
+/// A minion kind (DT_MinionInfo): its share of the summoner's damage and its seconds between attacks.
+#[derive(Clone, Debug)]
+pub struct MinionRow {
+    pub row: String,
+    /// DT_StatusEffects row that counts it on the player (`Summon_*`, stacks = how many stand).
+    pub status: String,
+    pub damage_scale: f64,
+    /// AttackInterval X..Y seconds.
+    pub interval: (f64, f64),
+}
+
+/// What a weapon attack summons (DT_MinionGroups, keyed by attack row): the group, and the one it summons
+/// while the player holds `empowered_tag`.
+#[derive(Clone, Debug)]
+pub struct MinionGroupRow {
+    pub attack: String,
+    pub empowered_tag: String,
+    pub group: Vec<(String, i64)>,
+    pub empowered: Vec<(String, i64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -277,6 +299,8 @@ pub struct SigilAnswerRow {
     pub id: String,
     pub name: String,
     pub text: String,
+    /// What each point past the first adds (`More`).
+    pub more: String,
     pub tag: String,
     pub kit: String,
 }
@@ -332,6 +356,16 @@ pub struct TreeLayoutNode {
     pub row: Option<String>,
     /// Rows of a choice node's options; empty when the layout does not list them.
     pub options: Vec<String>,
+    /// Outer tree (build 27136414+): the branch it belongs to (its Endless node's id), its step (1-6 the path,
+    /// 7 the Endless node) and the core hub the branch hangs on. Outer nodes cost outer points, not skill points.
+    pub outer: Option<OuterPlace>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct OuterPlace {
+    pub branch: String,
+    pub step: i64,
+    pub anchor: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -357,12 +391,17 @@ pub struct GameData2 {
     pub charge_gates: ChargeGates,
     /// Per-sigil and per-attack scales (`DRBalanceSigils`).
     pub sigil_balance: SigilBalance,
+    /// Oath Mastery (`DRBalanceMastery`, new in 27229859); `None` on older builds.
+    pub mastery: Option<MasteryBalance>,
     pub attributes: Vec<AttrRow>,
     pub items: HashMap<String, ItemRow>,
     pub affixes: Vec<AffixRow>,
     pub modifiers: Vec<ModifierRow>,
     pub runes: Vec<RuneRow>,
     pub oathwords: Vec<OathwordRow>,
+    /// Necromancer minions (DT_MinionInfo) and what each attack summons (DT_MinionGroups); empty when absent.
+    pub minions: Vec<MinionRow>,
+    pub minion_groups: Vec<MinionGroupRow>,
     pub oaths: Vec<OathRow>,
     pub sigils: Vec<SigilRow>,
     pub attacks: Vec<AttackRow>,
@@ -493,6 +532,73 @@ pub struct ChargeGates {
     pub ceilings: BTreeMap<String, f64>,
 }
 
+/// `[/Script/DwarvenRealms.DRBalanceMastery]` (new in 27229859, CDO 0x38..0x68, static copy 0xa06def8).
+/// - Bonus builder 0x513ede0, from Mastery level 1: the stance's damage tag x level x `damage_per_level` (read as
+///   Endless damage, INFERRED from the EndlessDescriptionTree text), and for a melee stance flat
+///   `Base.Armor` x level x `armour_per_level`.
+/// - Cross charge (0x4c45750, 0x4c4f970, 0x4c51dc0): level x `cross_charge_per_level`.
+/// - XP (0x51469b0, 0x4ebcbf0): oath levels 1-30, then Mastery level k costs `base_xp + growth_xp x k`, x
+///   `step_factor` once more every `step_every` levels from `step_from`.
+#[derive(Clone, Debug, Serialize)]
+pub struct MasteryBalance {
+    pub damage_per_level: f64,
+    pub armour_per_level: f64,
+    pub cross_charge_per_level: f64,
+    pub base_xp: f64,
+    pub growth_xp: f64,
+    pub step_from: i64,
+    pub step_every: i64,
+    pub step_factor: f64,
+}
+
+impl Default for MasteryBalance {
+    fn default() -> Self {
+        MasteryBalance {
+            damage_per_level: 0.0025,
+            armour_per_level: 0.125,
+            cross_charge_per_level: 0.000625,
+            base_xp: 800.0,
+            growth_xp: 0.5,
+            step_from: 5000,
+            step_every: 1000,
+            step_factor: 1.5,
+        }
+    }
+}
+
+/// Oath levels before Mastery.
+pub const OATH_LEVELS: i64 = 30;
+
+impl MasteryBalance {
+    /// Total stance XP to reach oath level `l` (1-30, 0x51469b0 without its Mastery part).
+    pub fn oath_xp(l: i64) -> f64 {
+        let m = l.clamp(0, OATH_LEVELS) as f64;
+        let a = (m - 5.0).max(0.0);
+        250.0 * m + 25.0 * m * (m + 1.0) + 100.0 * a * (a + 1.0)
+    }
+
+    /// XP of Mastery level `k` alone (k >= 1).
+    pub fn level_xp(&self, k: i64) -> f64 {
+        let steps = if k >= self.step_from { (k - self.step_from) / self.step_every + 1 } else { 0 };
+        (self.base_xp + self.growth_xp * k as f64) * self.step_factor.powi(steps.min(i32::MAX as i64) as i32)
+    }
+
+    /// Mastery level reached with `xp` total stance XP (0 before oath level 30).
+    pub fn level_from_xp(&self, xp: f64) -> i64 {
+        let mut left = xp - Self::oath_xp(OATH_LEVELS);
+        let mut k = 0;
+        while k < 1_000_000 {
+            let c = self.level_xp(k + 1);
+            if !(c > 0.0) || left < c {
+                break;
+            }
+            left -= c;
+            k += 1;
+        }
+        k
+    }
+}
+
 /// `[/Script/DwarvenRealms.DRBalanceSigils]` (new in 27136414): `SigilBaseScale` multiplies a sigil's damage
 /// (final = Skill x steps x 2 x SigilBaseScale, 0x4c4c960) and `AttackChargeScale` the charge a weapon attack gives
 /// its own sigil (0x4c3f240). The code keeps a value only if it is finite and at least 1 (getters 0x4e81b90,
@@ -573,6 +679,7 @@ impl GameData2 {
         let mut gd = GameData2 { build, tables, texts, english, config, ..GameData2::empty(root, lang) };
         gd.charge_gates = gd.read_charge_gates();
         gd.sigil_balance = gd.read_sigil_balance();
+        gd.mastery = gd.read_mastery();
         gd.load_views()?;
         Ok(gd)
     }
@@ -596,12 +703,15 @@ impl GameData2 {
             config: HashMap::new(),
             charge_gates: ChargeGates::default(),
             sigil_balance: SigilBalance::default(),
+            mastery: None,
             attributes: Vec::new(),
             items: HashMap::new(),
             affixes: Vec::new(),
             modifiers: Vec::new(),
             runes: Vec::new(),
             oathwords: Vec::new(),
+            minions: Vec::new(),
+            minion_groups: Vec::new(),
             oaths: Vec::new(),
             sigils: Vec::new(),
             attacks: Vec::new(),
@@ -622,6 +732,17 @@ impl GameData2 {
     /// Path of a table by asset name.
     pub fn table_path(&self, name: &str) -> Option<&Path> {
         self.tables.get(name).map(PathBuf::as_path)
+    }
+
+    /// Last level that gives a skill point (DA_Pacing_Season1 `LastSkillPointLevel`); levels past it give one
+    /// outer point each (inferred: a level 217 season save spends exactly 200 skill points and 17 outer points).
+    /// `None` without an outer tree (older builds: skill points go on past 200).
+    pub fn last_skill_point_level(&self) -> Option<i64> {
+        if !self.tree.nodes.iter().any(|n| n.outer.is_some()) {
+            return None;
+        }
+        let pacing = self.asset("DA_Pacing_Season1").ok().and_then(|d| d.iter().find_map(|e| e["Properties"]["LastSkillPointLevel"].as_i64()));
+        Some(pacing.unwrap_or(A::LAST_SKILL_POINT_LEVEL))
     }
 
     /// Raw export of an asset (the CUE4Parse array of exports).
@@ -678,6 +799,22 @@ impl GameData2 {
     /// A numeric config value (the last one of the key).
     pub fn config_f64(&self, class: &str, key: &str) -> Option<f64> {
         self.config_values(class, key).last()?.parse().ok()
+    }
+
+    fn read_mastery(&self) -> Option<MasteryBalance> {
+        let f = |k: &str| self.config_f64("DRBalanceMastery", k);
+        let d = MasteryBalance::default();
+        // The section is the marker: without its per-level damage, the build predates the Mastery rework.
+        Some(MasteryBalance {
+            damage_per_level: f("MasteryDamagePerLevel")?,
+            armour_per_level: f("MasteryArmourPerLevel").unwrap_or(d.armour_per_level),
+            cross_charge_per_level: f("CrossChargePerMasteryLevel").unwrap_or(d.cross_charge_per_level),
+            base_xp: f("MasteryBaseXp").unwrap_or(d.base_xp),
+            growth_xp: f("MasteryGrowthXp").unwrap_or(d.growth_xp),
+            step_from: f("MasteryStepFrom").map(|v| v as i64).unwrap_or(d.step_from),
+            step_every: f("MasteryStepEvery").map(|v| v as i64).unwrap_or(d.step_every).max(1),
+            step_factor: f("MasteryStepFactor").unwrap_or(d.step_factor),
+        })
     }
 
     fn read_sigil_balance(&self) -> SigilBalance {
@@ -816,6 +953,21 @@ impl GameData2 {
                 rule_text: self.ftext(&r["RuleText"]),
             });
         }
+        // Absent before the necromancer oaths: not reported as missing.
+        let handle = |v: &Json| v["RowName"].as_str().or(v.as_str()).unwrap_or("None").to_string();
+        for (row, r) in self.rows("DT_MinionInfo").unwrap_or_default() {
+            let s = &r["MinionStats"];
+            self.minions.push(MinionRow {
+                row,
+                status: handle(&r["StatusEffect"]),
+                damage_scale: s["DamageScale"].as_f64().unwrap_or(0.0),
+                interval: (s["AttackInterval"]["X"].as_f64().unwrap_or(0.0), s["AttackInterval"]["Y"].as_f64().unwrap_or(0.0)),
+            });
+        }
+        for (attack, r) in self.rows("DT_MinionGroups").unwrap_or_default() {
+            let group = |v: &Json| v.as_array().into_iter().flatten().map(|e| (handle(&e["RowHandle"]), e["Amount"].as_i64().unwrap_or(0))).collect::<Vec<_>>();
+            self.minion_groups.push(MinionGroupRow { attack, empowered_tag: tag_of(&r["EmpoweredTag"]), group: group(&r["GroupConfig"]), empowered: group(&r["EmpoweredGroupConfig"]) });
+        }
         for (id, r) in self.optional("DT_SubclassTrees") {
             let nodes = r["Nodes"].as_array().into_iter().flatten().map(|n| self.oath_node(n)).collect();
             self.oaths.push(OathRow {
@@ -951,6 +1103,7 @@ impl GameData2 {
                 id: a["ID"].as_str().unwrap_or("").to_string(),
                 name: self.ftext(&a["Name"]),
                 text: self.ftext(&a["Text"]),
+                more: self.ftext(&a["More"]),
                 tag: tag_of(&a["Tag"]),
                 kit: a["Kit"].as_str().unwrap_or("None").to_string(),
             };
@@ -1065,6 +1218,21 @@ impl GameData2 {
         out
     }
 
+    /// Place of a main tree row in the outer tree; `None` for a core row. The extractor's layout says it; without
+    /// it, the row names (`UI_SkillTreeNode_Outer_<Branch>[_<step>]`) do.
+    pub fn outer(&self, row: &str) -> Option<OuterPlace> {
+        if let Some(n) = self.tree.nodes.iter().find(|n| n.row.as_deref() == Some(row) || n.id == row) {
+            if n.outer.is_some() {
+                return n.outer.clone();
+            }
+        }
+        let rest = row.strip_prefix("UI_SkillTreeNode_Outer_")?;
+        Some(match rest.rsplit_once('_') {
+            Some((b, s)) if s.bytes().all(|c| c.is_ascii_digit()) => OuterPlace { branch: format!("UI_SkillTreeNode_Outer_{b}"), step: s.parse().unwrap_or(0), anchor: None },
+            _ => OuterPlace { branch: row.to_string(), step: 7, anchor: None },
+        })
+    }
+
     /// Main tree layout: the extractor's `skill_tree.json` when it has nodes, else DA_SkillTree (DRTreeData).
     fn tree_layout(&self) -> Result<TreeLayout> {
         let file = self.root.join("data/extracted/skill_tree.json");
@@ -1090,6 +1258,7 @@ impl GameData2 {
                     icon: self.icon(&n["Icon"]),
                     row: Some(id.clone()),
                     options: Vec::new(),
+                    outer: None,
                     id,
                 }
             })
@@ -1128,6 +1297,11 @@ impl GameData2 {
                     icon: asset(&n["icon"]),
                     row: n["row"].as_str().map(str::to_string),
                     options: n["options"].as_array().into_iter().flatten().filter_map(|o| o["row"].as_str().map(str::to_string)).collect(),
+                    outer: (n["tier"].as_str() == Some("outer")).then(|| OuterPlace {
+                        branch: n["branch"].as_str().unwrap_or("").to_string(),
+                        step: n["step"].as_i64().unwrap_or(0),
+                        anchor: n["anchor"].as_str().map(str::to_string),
+                    }),
                 }
             })
             .collect();
@@ -1164,6 +1338,21 @@ mod tests {
         let chosen = serde_json::json!([{"Target": "EDRNodeEffectTarget::ChosenModifier", "Tag": {"TagName": "None"}, "ValuePerRank": 1.0}]);
         assert_eq!(node(chosen).kind, "Modifier");
         assert_eq!(node(serde_json::json!([])).kind, "SigilInsight");
+    }
+
+    #[test]
+    fn mastery_level_from_stance_xp() {
+        let m = MasteryBalance::default();
+        assert_eq!(MasteryBalance::oath_xp(1), 300.0);
+        assert_eq!(MasteryBalance::oath_xp(30), 95750.0);
+        assert_eq!(m.level_from_xp(95749.0), 0);
+        assert_eq!(m.level_from_xp(95750.0 + 800.5), 1);
+        // 525 levels cost 800 x 525 + 0.25 x 525 x 526 = 489037.5, the 526th 1063.
+        assert_eq!(m.level_from_xp(95750.0 + 489037.5), 525);
+        assert_eq!(m.level_from_xp(95750.0 + 489037.5 + 1062.0), 525);
+        // From level 5000 a level costs x1.5.
+        assert_eq!(m.level_xp(5000), 3300.0 * 1.5);
+        assert_eq!(m.level_xp(6000), 3800.0 * 2.25);
     }
 
     #[test]

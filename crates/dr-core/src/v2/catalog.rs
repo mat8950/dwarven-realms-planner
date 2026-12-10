@@ -192,6 +192,8 @@ pub struct TreeNode2 {
     /// The node's own row (None for choice nodes, whose rows are `options`).
     pub skill: Option<SkillNode2>,
     pub options: Vec<SkillNode2>,
+    /// Outer tree node: branch, step, hub. Costs outer points.
+    pub outer: Option<super::data::OuterPlace>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -246,6 +248,8 @@ pub struct Catalog2 {
     pub stances: Vec<StanceInfo>,
     pub weapons: Vec<WeaponInfo2>,
     pub affixes: Vec<Affix2>,
+    /// Tags a Runeforge Move can carry (runeforge.rs).
+    pub movable_lines: Vec<String>,
     pub modifiers: Vec<Modifier2>,
     pub runes: Vec<RuneInfo>,
     pub oathwords: Vec<OathwordInfo>,
@@ -376,7 +380,7 @@ impl Catalog2 {
                     n.options.iter().filter_map(|r| main.get(r.as_str())).map(|s| skill_node(s)).collect()
                 };
                 let skill = n.row.as_deref().and_then(|r| main.get(r)).map(|s| skill_node(s));
-                TreeNode2 { id: n.id.clone(), kind: n.kind.clone(), x: n.x, y: n.y, size: n.size, icon: n.icon.clone(), skill, options }
+                TreeNode2 { id: n.id.clone(), kind: n.kind.clone(), x: n.x, y: n.y, size: n.size, icon: n.icon.clone(), skill, options, outer: n.outer.clone() }
             })
             .collect();
         let mut branches: BTreeMap<String, Vec<SkillNode2>> = BTreeMap::new();
@@ -409,6 +413,7 @@ impl Catalog2 {
                 .iter()
                 .map(|a| Affix2 { row: a.row.clone(), tag: a.tag.clone(), value: a.value, per_level: a.per_level, rollable: a.rollable, min_item_level: a.min_item_level })
                 .collect(),
+            movable_lines: super::runeforge::movable_tags(gd),
             modifiers: gd
                 .modifiers
                 .iter()

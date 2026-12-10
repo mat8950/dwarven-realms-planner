@@ -75,6 +75,8 @@
 
   const budget = $derived(planner2.treeBudget())
   const spent = $derived(planner2.treeSpent())
+  const outerBudget = $derived(planner2.outerBudget())
+  const outerSpent = $derived(planner2.outerSpent())
   const info = (tag: string) => planner2.catalog?.attributes[tag]
   const bonusText = (o: SkillNode2) => o.bonuses.map(([tg, v]) => `${formatValue2(v, info(tg))} ${info(tg)?.name || tg.split('.').pop()}`).join(' · ')
   const optLabel = (o: SkillNode2) => o.title || o.name || o.row
@@ -248,6 +250,10 @@
     <div class="points" class:over={spent > budget}>
       <span class="big">{spent}</span> {t('tree.budget', { max: budget })}
       <span class="rest">{spent <= budget ? t('tree.left', { n: budget - spent }) : t('tree.over', { n: spent - budget })}</span>
+    </div>
+    <div class="points outer" class:over={outerSpent > outerBudget} title={t('tree.outerTitle')}>
+      <span class="olabel">{t('tree.outer')}</span> <span class="big">{outerSpent}</span> {t('tree.budget', { max: outerBudget })}
+      <span class="rest">{outerSpent <= outerBudget ? t('tree.left', { n: outerBudget - outerSpent }) : t('tree.over', { n: outerSpent - outerBudget })}</span>
     </div>
     <div class="actions">
       <button class="btn" disabled={planner2.tree === null && planner2.treeRanks === null} onclick={() => ((planner2.tree = null), (planner2.treeRanks = null))}>{t('tree.saveTree')}</button>
@@ -437,6 +443,15 @@
   .points .rest {
     margin-left: 8px;
     font-size: 13px;
+  }
+  .points.outer .big {
+    font-size: 18px;
+  }
+  .points .olabel {
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-faint);
   }
   .points.over .big,
   .points.over .rest {

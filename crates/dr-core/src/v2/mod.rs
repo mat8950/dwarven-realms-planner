@@ -6,10 +6,14 @@
 
 pub mod assumptions;
 pub mod catalog;
+pub mod combat;
 pub mod data;
 pub mod dps;
 pub mod optimize;
 pub mod planner;
+pub mod rupture;
+pub mod runeforge;
+pub mod runes;
 pub mod save;
 pub mod stats;
 

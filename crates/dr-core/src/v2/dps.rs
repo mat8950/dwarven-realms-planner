@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::assumptions as A;
+use super::combat::{self, ArmyLine, Volley};
 use super::data::{AttackRow, GameData2, OathNodeRow, OathRow, SigilRow};
 use super::save::OathState;
 use super::stats::Stats2;
@@ -167,6 +168,9 @@ pub struct SigilDps {
     pub hit_boss: f64,
     pub hit_linked: f64,
     pub hit_linked_boss: f64,
+    /// Hits a fire lands on one enemy (DT_SigilTrees texts and answers), and on the Situation's targets.
+    pub hits_per_fire: f64,
+    pub hits_on_targets: f64,
     /// Charge a fire needs (CHARGE-27112094 table).
     pub charges_needed: f64,
     /// Charge the rotation brings per second.
@@ -183,10 +187,24 @@ pub struct SigilDps {
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
+pub struct MinionDps {
+    pub row: String,
+    pub count: i64,
+    pub damage_scale: f64,
+    pub attacks_per_sec: f64,
+    /// One minion attack (the player's hit x DamageScale x minion bonuses).
+    pub hit: f64,
+    pub dps: f64,
+    pub dps_boss: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Dps2 {
     pub attacks: Vec<AttackDps2>,
     pub basic: AttackDps2,
     pub sigils: Vec<SigilDps>,
+    /// The army the attacks keep up (DT_MinionGroups), each line's damage per second.
+    pub minions: Vec<MinionDps>,
     /// Weapon hit of the player (Flat x More x (1 + Choice) x (1 + Endless), average crit), what attacks multiply.
     pub player_hit: f64,
     /// Rotation: share of the time spent in weapon attacks and in basic swings.
@@ -208,6 +226,17 @@ pub struct DpsInput<'a> {
     pub distance: Distance,
     /// Sigil tree kits that change charge or fire, by sigil id.
     pub kits: BTreeMap<String, SigilKits>,
+    /// Hits of a fire by sigil id (a sigil missing: its default hits).
+    pub volleys: BTreeMap<String, Volley>,
+    /// Enemies in a sigil's reach (at least 1).
+    pub targets: f64,
+    /// Minions standing, and the multiplier on their damage (Warlord's Banner).
+    pub army: Vec<ArmyLine>,
+    pub minion_more: f64,
+    /// Oathword rules woken by the worn items (DT_Oathwords `Rule`).
+    pub oathwords: Vec<String>,
+    /// Health above 80 % (Hale Oath) and 90 % (Unbroken), from the Situation.
+    pub high_health: bool,
 }
 
 /// Where a hit lands for `DistanceProcsDamage_Near` (within 5 m) and `DistanceProcsDamage` (past 6 m): a
@@ -307,7 +336,9 @@ pub fn compute(gd: &GameData2, inp: &DpsInput, notes: &mut Vec<String>) -> Dps2 
             // the impact multiplies it by DM' = DM + the distance terms, so DM counts twice (the tooltip path
             // 0x4c4f7b0 does the same). SB: Heavy Hand Pact on the secondary attack.
             let heavy_hand = if *slot == "Secondary" { HEAVY_HAND_MORE.powi(copies(g(HEAVY_HAND_TAG))) } else { 1.0 };
-            let hit = player_hit * a.damage_mult * (a.damage_mult + distance) * a.oath_cast_scale * heavy_hand * (1.0 + bonus) * A::HITS_PER_CAST;
+            // Runelight: the secondary attack spends the runes the hits lit, +15 % each, 7 at most (taken full).
+            let runelight = if *slot == "Secondary" && g(combat::RUNELIGHT_TAG) > 0.0 { 1.0 + combat::RUNELIGHT_PER_RUNE * combat::RUNELIGHT_RUNES } else { 1.0 };
+            let hit = player_hit * a.damage_mult * (a.damage_mult + distance) * a.oath_cast_scale * heavy_hand * runelight * (1.0 + bonus) * A::HITS_PER_CAST;
             let extra = inp.oath.as_ref().map(|o| hook_damage(gd, o, &a.id, player_hit, hit)).unwrap_or(0.0);
             AttackDps2 {
                 id: a.id.clone(),
@@ -345,8 +376,19 @@ pub fn compute(gd: &GameData2, inp: &DpsInput, notes: &mut Vec<String>) -> Dps2 
     // Sigils (CHARGE-27112094 Q3, confirmed): a cast charges once, on its first hit. A basic swing gives 0.5 to
     // each sigil, an attack 1 x AttackChargeScale to its own line's sigil and its Mastery share to the other;
     // charge speed multiplies the gain, its bonus capped at +100 % (the excess becomes sigil damage).
-    let charge_factor = 1.0 + d.sigil_charge_speed.clamp(0.0, 1.0);
-    let cross = (CROSS_CHARGE_PER_MASTERY * inp.mastery as f64).clamp(0.0, 1.0);
+    let ow = |r: &str| inp.oathwords.iter().any(|o| o == r);
+    // Hale Oath: "Above 80% health, your sigils charge 20% faster" (taken into the charge speed and its cap).
+    let hale = if ow("HaleOath") && inp.high_health { 0.2 } else { 0.0 };
+    let charge_factor = 1.0 + (d.sigil_charge_speed + hale).clamp(0.0, 1.0);
+    // Oathword charges a cast adds to both sigils (not scaled by charge speed, inferred): Thane's Verdict "Critical
+    // hits give your sigils 1 extra charge (once an attack)", Anvil Cadence "Every fifth attack that hits gives
+    // your sigils 2 extra charges", Brawler's Due within 3 m and Steady Aim beyond 8 m "1 extra charge (once an
+    // attack)" under the Situation's distance.
+    let extra_charge = if ow("ThanesVerdict") { crit_p.clamp(0.0, 1.0) } else { 0.0 }
+        + if ow("AnvilCadence") { 2.0 / 5.0 } else { 0.0 }
+        + if ow("BrawlersDue") && inp.distance == Distance::Near { 1.0 } else { 0.0 }
+        + if ow("SteadyAim") && inp.distance == Distance::Far { 1.0 } else { 0.0 };
+    let cross = (gd.mastery.as_ref().map(|m| m.cross_charge_per_level).unwrap_or(CROSS_CHARGE_PER_MASTERY) * inp.mastery as f64).clamp(0.0, 1.0);
     let primary_element = inp.oath.as_ref().and_then(|o| o.pick("Sigil", "Primary")).and_then(|id| gd.sigil(&id)).map(|s| s.element.clone());
     let linked_mult = |slot: &str| attacks.iter().find(|a| a.slot == slot.to_lowercase()).map(|a| a.damage_mult).unwrap_or(1.0) + distance;
     let mut sigils: Vec<(SigilDps, SigilUnit)> = ["Primary", "Secondary"]
@@ -361,7 +403,11 @@ pub fn compute(gd: &GameData2, inp: &DpsInput, notes: &mut Vec<String>) -> Dps2 
             s.hit_boss = s.hit * unit.boss;
             s.hit_linked = unit.hit(linked_mult(slot));
             s.hit_linked_boss = s.hit_linked * unit.boss;
-            s.charges_needed = charges_needed(&sigil.id) * kits.needed();
+            let v = inp.volleys.get(&sigil.id).cloned().unwrap_or_else(|| combat::volley(&sigil.id, None, None));
+            s.hits_per_fire = v.hits;
+            s.hits_on_targets = v.on(inp.targets);
+            // Rapid Rite: "Your sigils need 20% fewer charges".
+            s.charges_needed = charges_needed(&sigil.id) * kits.needed() * if ow("RapidRite") { 0.8 } else { 1.0 };
             s.ceiling_per_sec = gd.charge_gates.ceiling(&sigil.id).map(|c| c / FIRE_CEILING_WINDOW_SECONDS);
             Some((s, unit))
         })
@@ -374,6 +420,7 @@ pub fn compute(gd: &GameData2, inp: &DpsInput, notes: &mut Vec<String>) -> Dps2 
                 a if a == sigil => LINKED_CHARGE * charge_scale(a),
                 a => cross * charge_scale(a),
             }
+            + extra_charge
     };
 
     // Rotation: the cast rates of the attacks and basic swings, and the fires each of them triggers, that
@@ -389,7 +436,7 @@ pub fn compute(gd: &GameData2, inp: &DpsInput, notes: &mut Vec<String>) -> Dps2 
         .map(|(s, unit)| SigilLine {
             needed: s.charges_needed,
             charges: slots.iter().map(|a| charges(a, &s.slot)).collect(),
-            fire_value: trigger_mult.iter().map(|m| unit.hit(*m) * A::HITS_PER_SIGIL).collect(),
+            fire_value: trigger_mult.iter().map(|m| unit.hit(*m) * s.hits_on_targets).collect(),
             ceiling: s.ceiling_per_sec,
         })
         .collect();
@@ -417,10 +464,22 @@ pub fn compute(gd: &GameData2, inp: &DpsInput, notes: &mut Vec<String>) -> Dps2 
         s.dps_boss = s.dps * unit.boss;
     }
     let sigils: Vec<SigilDps> = sigils.into_iter().map(|(s, _)| s).collect();
-    let total = attacks.iter().map(|a| a.dps).sum::<f64>() + basic.dps + sigils.iter().map(|s| s.dps).sum::<f64>();
-    let total_boss = attacks.iter().map(|a| a.dps_boss).sum::<f64>() + basic.dps_boss + sigils.iter().map(|s| s.dps_boss).sum::<f64>();
+    // The army (DT_MinionInfo): one attack every mean AttackInterval, the player's hit x DamageScale (the
+    // minion's base damage, GetMinionBaseDamage, is not traced: the player's hit inferred).
+    let minion_bonus = (1.0 + g(combat::MINION_DAMAGE_TAG)) * inp.minion_more;
+    let minions: Vec<MinionDps> = inp
+        .army
+        .iter()
+        .map(|m| {
+            let hit = player_hit * m.damage_scale * minion_bonus;
+            let dps = m.count as f64 * m.attacks_per_sec * hit;
+            MinionDps { row: m.row.clone(), count: m.count, damage_scale: m.damage_scale, attacks_per_sec: m.attacks_per_sec, hit, dps, dps_boss: dps * boss }
+        })
+        .collect();
+    let total = attacks.iter().map(|a| a.dps).sum::<f64>() + basic.dps + sigils.iter().map(|s| s.dps).sum::<f64>() + minions.iter().map(|m| m.dps).sum::<f64>();
+    let total_boss = attacks.iter().map(|a| a.dps_boss).sum::<f64>() + basic.dps_boss + sigils.iter().map(|s| s.dps_boss).sum::<f64>() + minions.iter().map(|m| m.dps_boss).sum::<f64>();
     let busy: f64 = attacks.iter().map(|a| a.casts_per_sec * a.cast_time).sum();
-    Dps2 { attacks, basic, sigils, player_hit, attack_time_share: busy, basic_share: basic_rate * swing, total, total_boss }
+    Dps2 { attacks, basic, sigils, minions, player_hit, attack_time_share: busy, basic_share: basic_rate * swing, total, total_boss }
 }
 
 /// Heavy Hand Pact (`SecondaryBuild.DoubleEnergyMoreDamage`, 0x4c4d770): the secondary attack's base damage
@@ -428,7 +487,7 @@ pub fn compute(gd: &GameData2, inp: &DpsInput, notes: &mut Vec<String>) -> Dps2 
 const HEAVY_HAND_TAG: &str = "EasyRPG.Items.Modifiers.SecondaryBuild.DoubleEnergyMoreDamage";
 const HEAVY_HAND_MORE: f64 = 1.4;
 
-fn copies(x: f64) -> i32 {
+pub(super) fn copies(x: f64) -> i32 {
     (x + 0.5).floor().max(0.0) as i32
 }
 
@@ -437,7 +496,8 @@ fn copies(x: f64) -> i32 {
 const BASIC_CHARGE: f64 = 0.5;
 /// Charge of an attack to its own line's sigil, x its AttackChargeScale (`DRBalanceSigils`, 1 when absent).
 const LINKED_CHARGE: f64 = 1.0;
-/// Share of an attack's charge the other sigil gets, per Oath Mastery level (0x4c3ed50), capped at 1.
+/// Share of an attack's charge the other sigil gets, per Oath Mastery level (0x4c3ed50), capped at 1. Build
+/// 27229859 reads it from `DRBalanceMastery.CrossChargePerMasteryLevel` (0.000625).
 const CROSS_CHARGE_PER_MASTERY: f64 = 0.01;
 /// `SigilFireCeiling*` is the most fires of one sigil per this window: a gate of 2 / Ceiling s between fires
 /// (0x4e708c0). A gated fire keeps its charge and the next one deals x StoredBars, so in steady state the

@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Dwarven Realms Planner",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "identifier": "fr.mat.drplanner",
   "build": {
     "frontendDist": "../dist",

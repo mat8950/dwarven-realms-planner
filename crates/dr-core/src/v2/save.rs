@@ -76,6 +76,10 @@ pub struct SaveItem {
     pub forged_amount: f64,
     /// Tags of the lines that rolled lucky (higher than their rarity's value).
     pub lucky: Vec<String>,
+    /// The Fossil's bars (`HeartXp`, build 27229859): (bar tag, total XP).
+    pub heart_xp: Vec<(String, f64)>,
+    /// Lines the Runeforge moved onto this legendary (`LineMoves`): the next move costs one more Ancestral rune.
+    pub line_moves: i64,
 }
 
 impl SaveItem {
@@ -99,6 +103,8 @@ impl SaveItem {
             forged_stat: enum_tail(&v["ForgedStat"]),
             forged_amount: v["ForgedAmount"].as_f64().unwrap_or(0.0),
             lucky: v["LuckyLines"].as_array().into_iter().flatten().map(tag_of).collect(),
+            line_moves: v["LineMoves"].as_i64().unwrap_or(0),
+            heart_xp: v["HeartXp"].as_array().into_iter().flatten().map(|b| (tag_of(&b["Bar"]), b["Xp"].as_f64().unwrap_or(0.0))).filter(|(t, x)| t != "None" && *x > 0.0).collect(),
         })
     }
 }
@@ -158,12 +164,20 @@ pub struct Character {
     pub sigil_trees: BTreeMap<String, SigilTreeState>,
     pub rolled_cards: Vec<String>,
     pub card_learns: i64,
+    /// Highest rupture completed (`CompletedRuptures`), 0 when none.
+    pub best_rupture: i64,
     pub elven_flowers: BTreeMap<String, f64>,
     pub found_rune_words: Vec<String>,
     pub heart_xp: f64,
+    /// Total XP of each stance (`PlayerData/<Stance>Skill`, only the stances played), by stance value.
+    pub stance_xp: BTreeMap<u8, f64>,
     /// Active status effects when saved: (row, stacks).
     pub status_effects: Vec<(String, i64)>,
 }
+
+/// Save key of each stance's XP (`DRStanceComponent` `<Name>SkillXp`, saved as `<Name>Skill`).
+const STANCE_XP_KEYS: [(u8, &str); 8] =
+    [(0, "UnarmedSkill"), (1, "OneHandSkill"), (3, "SpearSkill"), (4, "TwoHandSkill"), (5, "MaulsSkill"), (6, "BowSkill"), (7, "MagerySkill"), (8, "ScytheSkill")];
 
 pub fn read_character(path: &Path) -> Result<Character> {
     let p = load_json(path)?;
@@ -224,9 +238,16 @@ pub fn read_character(path: &Path) -> Result<Character> {
             .collect(),
         rolled_cards: p["RolledCards"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect(),
         card_learns: p["RuptureCardLearns"].as_i64().unwrap_or(0),
+        best_rupture: [&p["CompletedRuptures"], &pd["CompletedRuptures"]]
+            .into_iter()
+            .flat_map(|v| v.as_array().into_iter().flatten())
+            .filter_map(Json::as_i64)
+            .max()
+            .unwrap_or(0),
         elven_flowers: map_entries(&p["ElvenFlowersPlanted"]).map(|(k, v)| (key_str(k), v.as_f64().unwrap_or(0.0))).collect(),
         found_rune_words: p["FoundRuneWords"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect(),
         heart_xp: p["HeartFedXp"].as_f64().unwrap_or(0.0),
+        stance_xp: STANCE_XP_KEYS.iter().filter_map(|(s, k)| Some((*s, pd[*k].as_f64().filter(|v| *v > 0.0)?))).collect(),
         status_effects,
     })
 }

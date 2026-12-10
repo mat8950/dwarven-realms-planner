@@ -37,6 +37,18 @@ export const CHAR_PREFIX = 'EasyRPG.Attributes.Characteristics.'
 export const CHARACTERISTICS = ['Strength', 'Agility', 'Stamina', 'Intelligence', 'Wisdom', 'Luck'].map((n) => CHAR_PREFIX + n)
 const MOD_PREFIX = 'EasyRPG.Items.Modifiers.'
 const OBJECTIVE_KEY = 'dr-planner.v2.objective'
+const FELLOWSHIP_KEY = 'dr-planner.v2.fellowship'
+
+/** Fellowship ranks: account-wide and not in the save, so the planner keeps the last ones entered. */
+function loadFellowship(): { fellowship_vigor: number; fellowship_steadfast: number } {
+  try {
+    const o = JSON.parse(localStorage.getItem(FELLOWSHIP_KEY) ?? '{}')
+    const n = (v: unknown) => Math.max(0, Math.round(Number(v) || 0))
+    return { fellowship_vigor: n(o.vigor), fellowship_steadfast: n(o.steadfast) }
+  } catch {
+    return { fellowship_vigor: 0, fellowship_steadfast: 0 }
+  }
+}
 
 export const probeKey = (tag: string, value: number) => `${tag}|${value}`
 const sameKey = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
@@ -106,7 +118,7 @@ class Planner2 {
   /** Active status effects (null: the save's). */
   statusEffects = $state<Record<string, number> | null>(null)
   effects = $state<Attr[]>([])
-  situation = $state<Situation2>({ oath_mastery: 0, heart_stoneskin: 0, distance: 'neither' })
+  situation = $state<Situation2>({ oath_mastery: 0, heart_stoneskin: 0, distance: 'neither', ...loadFellowship() })
 
   stats = $state<StatsView2 | null>(null)
   /** The save as it is, same situation: what the changes compare against. */
@@ -142,6 +154,11 @@ class Planner2 {
   /** Oath points the search may place: the full tree (the build to aim for, default), a number, or the save's. */
   optHorizon = $state<'full' | 'custom' | 'save'>('full')
   optBudget = $state<number>(20)
+  /** Outer points the search places: the save's earned ones placed again (default), a number, or none moved. */
+  optOuter = $state<'earned' | 'custom' | 'keep'>('earned')
+  optOuterPoints = $state<number>(50)
+  /** Rupture limits: enemy hit multiplier, hits to take, time to kill (calibrated on the best rupture or set). */
+  optRupture = $state({ hit_mult: 1, hits: 2, kill: 'best' as 'best' | 'custom', kill_seconds: 10, deepened: false, stoneward: false })
   optimized = $state<Optimize2 | null>(null)
   optimizedFor = $state('')
   optimizing = $state(false)
@@ -218,7 +235,7 @@ class Planner2 {
     this.elvenNodes = null
     this.statusEffects = null
     this.effects = []
-    this.situation = { oath_mastery: 0, heart_stoneskin: 0, distance: 'neither' }
+    this.situation = { oath_mastery: 0, heart_stoneskin: 0, distance: 'neither', ...loadFellowship() }
     this.selected = null
     this.appliedLabel = null
   }
@@ -230,6 +247,15 @@ class Planner2 {
     const items = [...c.items.map((i) => i.slot!), 'weapon' as const].filter((s) => this.isEdited(s)).length
     const others = [this.tree, this.treeRanks, this.characteristics, this.cards, this.elvenNodes].filter((x) => x !== null).length
     return items + others + Object.keys(this.oaths).length + (this.stance !== null ? 1 : 0)
+  }
+
+  setFellowship(k: 'fellowship_vigor' | 'fellowship_steadfast', v: number) {
+    this.situation = { ...this.situation, [k]: Math.max(0, Math.round(v || 0)) }
+    try {
+      localStorage.setItem(FELLOWSHIP_KEY, JSON.stringify({ vigor: this.situation.fellowship_vigor, steadfast: this.situation.fellowship_steadfast }))
+    } catch {
+      // no storage: the ranks last for this session
+    }
   }
 
   setObjective(o: Objective2) {
@@ -410,13 +436,22 @@ class Planner2 {
     ),
   )
 
+  /** Outer tree rows: they cost outer points, a pool apart from skill points. */
+  outerRows = $derived(
+    new Set(
+      (this.catalog?.skill_tree.nodes ?? [])
+        .filter((n) => n.outer)
+        .flatMap((n) => [...(n.skill ? [n.skill.row] : []), ...n.options.map((o) => o.row)]),
+    ),
+  )
+
   /** Points a set of rows costs at the given ranks (rows unknown to the catalog cost 1, as in the engine). */
-  private treeCost(rows: string[], rank: (row: string) => number): number {
-    return rows.reduce((s, r) => s + (this.treeCosts.get(r) ?? 1) * rank(r), 0)
+  private treeCost(rows: string[], rank: (row: string) => number, outer = false): number {
+    return rows.filter((r) => this.outerRows.has(r) === outer).reduce((s, r) => s + (this.treeCosts.get(r) ?? 1) * rank(r), 0)
   }
 
-  /** Points the character has for the main tree: what the save's nodes cost plus what is left. Shown as is,
-   *  even when the engine finds the save over budget (`skill_points` < 0): that points at a counting error. */
+  /** Skill points the character has for the core tree: what the save's core nodes cost plus what is left. Shown
+   *  as is, even when the engine finds the save over budget (`skill_points` < 0): that points at a counting error. */
   treeBudget(): number {
     const c = this.character
     if (!c) return 0
@@ -425,6 +460,16 @@ class Planner2 {
 
   treeSpent(): number {
     return this.treeCost(this.treeRows(), (r) => this.treeRank(r))
+  }
+
+  /** Outer points the character has earned (one a level past the last skill point level). */
+  outerBudget(): number {
+    const c = this.character
+    return c ? (c.outer_spent ?? 0) + (c.outer_points ?? 0) : 0
+  }
+
+  outerSpent(): number {
+    return this.treeCost(this.treeRows(), (r) => this.treeRank(r), true)
   }
 
   // ---- progression ----
@@ -734,7 +779,29 @@ class Planner2 {
       // The search stops placing points when no node can take more, so a large budget fills the whole tree.
       const budget =
         this.optHorizon === 'full' ? 999 : this.optHorizon === 'custom' && Number.isFinite(this.optBudget) && this.optBudget > 0 ? Math.round(this.optBudget) : null
-      const opts = { ...$state.snapshot(this.optParts), objective: this.optObjective, oath_budget: budget, lang: i18n.language.game }
+      const outer =
+        this.optOuter === 'earned'
+          ? this.outerBudget()
+          : this.optOuter === 'custom' && Number.isFinite(this.optOuterPoints) && this.optOuterPoints >= 0
+            ? Math.round(this.optOuterPoints)
+            : null
+      const r = this.optRupture
+      const num = (v: number, d: number, min: number) => (Number.isFinite(v) && v >= min ? v : d)
+      const rupture = {
+        hit_mult: num(r.hit_mult, 1, 0),
+        hits: num(r.hits, 2, 0.1),
+        kill_seconds: r.kill === 'custom' ? num(r.kill_seconds, 10, 0.01) : null,
+        deepened: r.deepened,
+        stoneward: r.stoneward,
+      }
+      const opts = {
+        ...$state.snapshot(this.optParts),
+        objective: this.optObjective,
+        oath_budget: budget,
+        outer_points: outer,
+        rupture,
+        lang: i18n.language.game,
+      }
       this.optimized = await api2.optimize(c.save, build, opts)
       this.optimizedFor = JSON.stringify(build)
     } catch (e) {

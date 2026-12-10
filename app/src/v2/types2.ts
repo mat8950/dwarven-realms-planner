@@ -179,6 +179,8 @@ export interface TreeNode2 {
   /** The node's own row (none for choice nodes, whose rows are `options`). */
   skill: SkillNode2 | null
   options: SkillNode2[]
+  /** Outer tree node (its branch, step 1-6 or 7 for Endless, core hub); costs outer points. */
+  outer?: { branch: string; step: number; anchor: string | null } | null
 }
 
 export interface SkillTree2 {
@@ -240,6 +242,8 @@ export interface Catalog2 {
   /** Sigil progression trees (DT_SigilTrees; empty before build 27112094). Not shown yet. */
   sigil_trees?: SigilTreeRow[]
   status_effects?: StatusEffectInfo2[]
+  /** Tags a Runeforge Move can carry (runeforge.rs). */
+  movable_lines?: string[]
 }
 
 export interface SigilAnswerRow {
@@ -285,6 +289,8 @@ export interface ItemView2 {
   hearts: number
   /** Tags of the lines that rolled lucky. */
   lucky: string[]
+  /** Lines the Runeforge moved onto it (legendaries); the next move costs this + 1 Ancestral runes. */
+  line_moves: number
 }
 
 export interface OathState {
@@ -319,8 +325,12 @@ export interface CharacterView2 {
   /** Owned rows of the main tree; rows above level 1 (Endless nodes) in `tree_ranks`. */
   tree: string[]
   tree_ranks: Record<string, number>
-  /** Main tree points left once the save's nodes are paid (each level costs its node's `points`). */
+  /** Main tree points left once the save's nodes are paid (each level costs its node's `points`). Outer nodes
+   *  are paid from their own pool. */
   skill_points: number
+  /** Outer points the save's outer nodes cost, and those left (one a level past the last skill point level). */
+  outer_spent: number
+  outer_points: number
   /** Oath tree points the character has; null while the engine can't read them. */
   oath_points: number | null
   /** Oath per stance (keys are stance numbers). */
@@ -354,6 +364,9 @@ export type Distance2 = 'neither' | 'near' | 'far'
 export interface Situation2 {
   oath_mastery: number
   heart_stoneskin: number
+  /** Fellowship ranks (online, not in the save): Vigor (+max health %) and Steadfast (+damage reduction %). */
+  fellowship_vigor: number
+  fellowship_steadfast: number
   distance: Distance2
 }
 
@@ -506,6 +519,12 @@ export interface InvItem2 extends ItemView2 {
   slots: number[]
   weapon: boolean
   stance: number | null
+  /** Unique or Flawless armour / jewellery: the Runeforge's Move can take a line from it. */
+  donor: boolean
+  /** Lines of the item a Move can carry (flat, rollable, not fixed; empty when not a donor). */
+  movable: Attr[]
+  /** Legendary armour / jewellery: a Move can put a line on it. */
+  move_target: boolean
 }
 
 export interface Container2 {
@@ -523,8 +542,55 @@ export type Objective2 = 'dps' | 'dps_boss' | 'effective_health' | 'max_health'
 
 // ---- build search (optimize.rs) ----
 
-/** What the build search maximises. */
-export type OptObjective2 = 'dps' | 'dps_boss'
+/** What the build search maximises: an `Objective2`, or the highest rupture the build survives and clears. */
+export type OptObjective2 = Objective2 | 'max_rupture'
+
+/** What the rupture limits assume about the enemies. */
+export interface RuptureOpts2 {
+  /** Enemy hit over the base damage (an elite's or a strong attack's multiplier). */
+  hit_mult: number
+  /** Hits the build must take without dying. */
+  hits: number
+  /** Seconds to kill one enemy of base health; null: the time the current build takes at the best rupture done. */
+  kill_seconds: number | null
+  /** Deepened fortune: 5 ruptures deeper, +25 % damage. */
+  deepened: boolean
+  stoneward: boolean
+}
+
+/** Highest ruptures of a build (with the fraction of the next level). */
+export interface RuptureLimit2 {
+  survive: number
+  kill: number
+  max: number
+  /** First rupture the game's map flags (a base hit after armor takes half the max health). */
+  danger: number
+}
+
+export interface RuptureRow2 {
+  rupture: number
+  /** Enemy hit after armor and damage reduction. */
+  hit: number
+  hit_pct: number
+  armor_reduction: number
+  enemy_health: number
+  kill_seconds: number
+}
+
+export interface Rupture2 {
+  /** Options used, the time to kill filled in. */
+  opts: RuptureOpts2
+  /** The time to kill is the one the current build takes at the save's best rupture. */
+  calibrated: boolean
+  limit: RuptureLimit2
+  rows: RuptureRow2[]
+  /** Highest rupture the save completed (0: none). */
+  best: number
+  max_health: number
+  armor: number
+  damage_reduction: number
+  dps: number
+}
 
 /** Options of a search (all optional: the engine's defaults are every part on, top 10, 40000 evaluations). */
 export interface OptimizeOpts {
@@ -541,6 +607,9 @@ export interface OptimizeOpts {
   stat_priorities?: boolean
   /** Oath points to place; null: the points spent in the save's current oath. */
   oath_budget?: number | null
+  /** Outer points to place again; null: the save's outer nodes stay. */
+  outer_points?: number | null
+  rupture?: Partial<RuptureOpts2>
   top_n?: number
   max_evaluations?: number
   lang?: string | null
@@ -579,6 +648,12 @@ export interface OptResult2 {
   /** Objective value and its change over the current build, in %. */
   value: number
   delta_pct: number
+  /** Totals of the build, whatever the objective. */
+  dps: number
+  dps_boss: number
+  max_health: number
+  effective_health: number
+  rupture: RuptureLimit2
   /** The build to compute as a what-if. */
   build: BuildInput2
   /** What to change, in game names ("Oath: …", "Primary sigil: …"). */
@@ -599,12 +674,46 @@ export interface StatPriority2 {
   gain_pct: number
 }
 
+/** Max health factor by factor (phase 2 rules): flat x pct x vigor x bulwark x endless x forged. */
+export interface HealthChain2 {
+  flat: number
+  pct: number
+  vigor: number
+  bulwark: number
+  bulwark_copies: number
+  endless: number
+  forged: number
+}
+
+/** A way to raise max health, measured on the current build: its gain on the totals, in %. */
+export interface HealthLever2 {
+  key: 'bulwark' | 'vigor_path' | 'vigor_endless' | 'heartstone' | 'fortitude' | 'max_health_pct' | 'forged'
+  tag: string
+  delta: number
+  max_health_pct: number
+  effective_health_pct: number
+  dps_pct: number
+  /** Rupture levels it adds to the survive limit. */
+  survive_levels: number
+}
+
+export interface Health2 {
+  chain: HealthChain2
+  max_health: number
+  effective_health: number
+  armor_reduction: number
+  damage_reduction: number
+  levers: HealthLever2[]
+}
+
 export interface Optimize2 {
   objective: OptObjective2
   baseline_value: number
   baseline: OptResult2
   results: OptResult2[]
   stat_priorities: StatPriority2[]
+  health: Health2
+  rupture: Rupture2
   assumptions: string[]
   evaluated: number
   /** The evaluation cap stopped the search before its end. */

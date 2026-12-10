@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use super::assumptions as A;
 use super::data::{GameData2, STANCES};
-use super::dps::{self, CardEffects, Distance, Dps2, DpsInput, OathView, SigilKits};
+use super::combat::{self, Volley};
+use super::dps::{self, CardEffects, Distance, Dps2, DpsInput, OathView, SigilKits, copies};
 use super::save::{self, Character, OathState, SaveItem, SigilTreeState};
 use super::stats::{self, Derived, FORGED, Groups, StatInput, Stats2};
 use crate::planner::{Attr, SaveEntry, SkillLevel};
@@ -39,6 +40,8 @@ pub struct ItemView2 {
     pub hearts: i64,
     /// Tags of the lines that rolled lucky.
     pub lucky: Vec<String>,
+    /// Lines the Runeforge moved onto it (`LineMoves`, legendaries).
+    pub line_moves: i64,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -59,6 +62,9 @@ pub struct CharacterView2 {
     /// Main tree points left: one at level 1, one a level above 1 and the Scarab trainer's, minus each owned
     /// row's cost x level.
     pub skill_points: i64,
+    /// Outer points the save's outer tree nodes cost, and those left (one a level past the last skill point level).
+    pub outer_spent: i64,
+    pub outer_points: i64,
     /// Oath tree points the character has: unknown (granted by oath XP on a native curve, not read), so `None`.
     pub oath_points: Option<i64>,
     pub oaths: BTreeMap<u8, OathState>,
@@ -102,18 +108,39 @@ mod double_option {
     }
 }
 
+/// Monograms the planner models outside the stat rules (combat.rs, dps.rs).
+const COMBAT_MONOGRAMS: [&str; 4] = ["Bloodlust.Base", "Bloodlust.DrawLife", "Runelight", "CrimsonThirst"];
+
+/// Oathword rules (`EDROathRule`) the DPS counts (dps.rs); the others are listed as not counted.
+pub const OATHWORDS_COUNTED: [&str; 6] = ["RapidRite", "ThanesVerdict", "AnvilCadence", "BrawlersDue", "SteadyAim", "HaleOath"];
+
 /// Game state a computation assumes.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Situation2 {
-    /// Oath Mastery level (it only grows once the oath tree is full): Paragon and cross charge.
+    /// Oath Mastery level: Paragon and cross charge, and from 27229859 damage and melee armor. 0: from the save's
+    /// stance XP when the build has `DRBalanceMastery`.
     #[serde(default)]
     pub oath_mastery: i64,
-    /// Heart Stoneskin level (DR toward 50 %).
+    /// Heart Stoneskin level (DR toward 50 %). 0: the Fossil's damage reduction bar.
     #[serde(default)]
     pub heart_stoneskin: i64,
+    /// Fellowship ranks (not in the local save): Vigor (max health %) and Steadfast (damage reduction %).
+    #[serde(default)]
+    pub fellowship_vigor: i64,
+    #[serde(default)]
+    pub fellowship_steadfast: i64,
     /// Where the hits land: near (within 5 m), far (past 6 m) or neither, for the distance bonuses.
     #[serde(default)]
     pub distance: Distance,
+    /// Enemies standing in a sigil's reach (its area hits each of them); 0 or 1: one enemy.
+    #[serde(default)]
+    pub targets: f64,
+    /// Bloodlust and Life stacks in combat; `None`: full (100, +10 a copy of ExtraStacks) when the monogram is worn.
+    #[serde(default)]
+    pub bloodlust_stacks: Option<i64>,
+    /// Health below Unbroken's threshold (R-PRISTINE: above 90 %, 75 % with all 4), so its +20 % is off.
+    #[serde(default)]
+    pub low_health: bool,
 }
 
 /// Edits of the loaded character; every `None` keeps the save's value.
@@ -242,6 +269,11 @@ pub struct InvItem2 {
     pub slots: Vec<u8>,
     pub weapon: bool,
     pub stance: Option<u8>,
+    /// Runeforge Move: the item can give a line (Unique or Flawless armour or jewellery) and the lines it can
+    /// give, or it can take one (a legendary armour or jewellery piece).
+    pub donor: bool,
+    pub movable: Vec<Attr>,
+    pub move_target: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -257,6 +289,11 @@ pub struct Container2 {
     pub saved: u64,
 }
 
+const ENDLESS_DAMAGE_TAG: &str = "EasyRPG.Attributes.Endless.Damage";
+const BASE_ARMOR_TAG: &str = "EasyRPG.Attributes.Base.Armor";
+const MAX_HEALTH_PCT_TAG: &str = "EasyRPG.Attributes.Base.MaxHealth%";
+const DAMAGE_REDUCTION_TAG: &str = "EasyRPG.Attributes.Base.DamageReduction%";
+
 /// Everything a computation needs, resolved from the save and the build edits.
 #[derive(Clone)]
 struct Prepared {
@@ -267,6 +304,9 @@ struct Prepared {
     mastery: i64,
     distance: Distance,
     kits: BTreeMap<String, SigilKits>,
+    volleys: BTreeMap<String, Volley>,
+    oathwords: Vec<String>,
+    situation: Situation2,
     notes: Vec<String>,
 }
 
@@ -341,6 +381,7 @@ impl<'g> Planner2<'g> {
             temper: it.temper,
             hearts: it.hearts,
             lucky: it.lucky.clone(),
+            line_moves: it.line_moves,
         }
     }
 
@@ -356,6 +397,9 @@ impl<'g> Planner2<'g> {
         let stance = weapon.as_ref().and_then(|w| gd.items.get(&w.row)).and_then(|r| r.stance).or_else(|| ch.oaths.keys().next().copied()).unwrap_or(0);
         let level_of = |table: &str| ch.skills.iter().filter(|s| s.table == table).map(|s| (s.row.clone(), s.level)).collect::<BTreeMap<_, _>>();
         let main = level_of(MAIN_TREE);
+        let cost = |outer: bool| main.iter().filter(|(r, _)| gd.outer(r).is_some() == outer).map(|(r, l)| gd.skill(MAIN_TREE, r).map(|s| s.points).unwrap_or(1) * l).sum::<i64>();
+        let (core_spent, outer_spent) = (cost(false), cost(true));
+        let points = earned_points(&ch, gd.last_skill_point_level(), core_spent, outer_spent);
         let view = CharacterView2 {
             save: path.display().to_string(),
             name: ch.name.clone(),
@@ -368,8 +412,10 @@ impl<'g> Planner2<'g> {
             tree: main.keys().cloned().collect(),
             tree_ranks: main.iter().filter(|(_, l)| **l != 1).map(|(r, l)| (r.clone(), *l)).collect(),
             // `GainedSkillPoints` leaves out the point of level 1: the Cerifera saves own `level` rows with
-            // `level - 1` gained points, and nothing unspent.
-            skill_points: available_skill_points(&ch) - main.iter().map(|(r, l)| gd.skill(MAIN_TREE, r).map(|s| s.points).unwrap_or(1) * l).sum::<i64>(),
+            // `level - 1` gained points, and nothing unspent. Outer rows cost outer points, a pool of their own.
+            skill_points: points.core - core_spent,
+            outer_spent,
+            outer_points: points.outer - outer_spent,
             oath_points: None,
             oaths: ch.oaths.clone(),
             sigil_kills: ch.sigil_trees.iter().map(|(k, v)| (k.clone(), v.kills)).collect(),
@@ -428,6 +474,20 @@ impl<'g> Planner2<'g> {
             let it = ch.equipment.get(slot).and_then(|x| x.as_ref());
             put(&mut src, &format!("item {slot}"), self.item_tags(it, b.items.get(&(slot as u8)), Some(slot as u8)));
         }
+        // The Fossil's bars (27229859): they stay with the worn Fossil whatever the build edits.
+        for it in ch.equipment.iter().flatten().filter(|it| !it.heart_xp.is_empty()) {
+            put(&mut src, "fossil", stats::fossil_tags(&it.heart_xp));
+        }
+        // Fellowship ranks (DRBalanceFellowship): their bonuses add to the matching sums.
+        let per = |k: &str, d: f64| gd.config_f64("DRBalanceFellowship", k).unwrap_or(d);
+        let mut fellowship = Vec::new();
+        if b.situation.fellowship_vigor > 0 {
+            fellowship.push((MAX_HEALTH_PCT_TAG.to_string(), per("VigorMaxHealthPerRank", 0.02) * b.situation.fellowship_vigor as f64));
+        }
+        if b.situation.fellowship_steadfast > 0 {
+            fellowship.push((DAMAGE_REDUCTION_TAG.to_string(), per("SteadfastDamageReductionPerRank", 0.01) * b.situation.fellowship_steadfast as f64));
+        }
+        put(&mut src, "fellowship", fellowship);
         let weapon = ch.hotbar.first().and_then(|x| x.as_ref());
         put(&mut src, "weapon", self.item_tags(weapon, b.weapon.as_ref(), None));
         let weapon_row = b.weapon_row.as_deref().or(weapon.map(|w| w.row.as_str()));
@@ -437,12 +497,32 @@ impl<'g> Planner2<'g> {
             bail!("unknown weapon row {r}");
         }
         let stance = b.stance.or_else(|| weapon_row.and_then(|r| gd.items.get(r)).and_then(|r| r.stance)).or_else(|| ch.oaths.keys().next().copied()).unwrap_or(0);
+        // Rune words of the weapon, the chest (slot 1) and the gloves (slot 3), with the build's sockets when edited.
+        let mut oathwords: Vec<String> = Vec::new();
+        {
+            use super::runes::{RuneSlot, words};
+            let worn = [(weapon, b.weapon.as_ref(), RuneSlot::Weapon, "weapon"), (ch.equipment.get(1).and_then(|x| x.as_ref()), b.items.get(&1), RuneSlot::Chest, "chest"), (ch.equipment.get(3).and_then(|x| x.as_ref()), b.items.get(&3), RuneSlot::Gloves, "gloves")];
+            for (it, edit, slot, label) in worn {
+                let Some(it) = it else {
+                    continue;
+                };
+                let sockets = edit.and_then(|e| e.sockets.clone()).unwrap_or_else(|| it.sockets.clone());
+                for w in words(gd, it, &sockets, slot, stance, &mut notes) {
+                    put(&mut src, &format!("rune word {label} {}", super::runes::stat_name(w.stat)), w.tags);
+                }
+                for o in super::runes::oathwords(gd, &sockets, slot) {
+                    let counted = OATHWORDS_COUNTED.contains(&o.rule.as_str());
+                    notes.push(format!("Oathword {} ({label}): {}{}", o.name, o.rule_text, if counted { "" } else { " (not counted)" }));
+                    oathwords.push(o.rule.clone());
+                }
+            }
+        }
         for l in src.iter().filter(|l| l.value > 0.0) {
             let Some(name) = l.tag.strip_prefix("EasyRPG.Items.Modifiers.") else {
                 continue;
             };
             let deps = gd.attribute(&l.tag).is_some_and(|a| !a.deps.is_empty());
-            if !deps && !stats::MODELLED_MONOGRAMS.contains(&name) && gd.modifiers.iter().any(|m| m.tag == l.tag) {
+            if !deps && !stats::MODELLED_MONOGRAMS.contains(&name) && !COMBAT_MONOGRAMS.contains(&name) && gd.modifiers.iter().any(|m| m.tag == l.tag) {
                 notes.push(format!("Monogram {name} ({}): its effect is in the combat code, not counted", l.source));
             }
         }
@@ -493,7 +573,40 @@ impl<'g> Planner2<'g> {
         let chars = b.characteristics.as_ref().unwrap_or(&ch.characteristics);
         put(&mut src, "characteristics", chars.iter().map(|(k, v)| (if k.starts_with(CHAR) { k.clone() } else { format!("{CHAR}{k}") }, *v)));
         // Status effects x stacks (capped at their max).
-        let status: BTreeMap<String, i64> = b.status_effects.clone().unwrap_or_else(|| ch.status_effects.iter().cloned().collect());
+        let mut status: BTreeMap<String, i64> = b.status_effects.clone().unwrap_or_else(|| ch.status_effects.iter().cloned().collect());
+        // Bloodlust and Draw Life monograms: their stacks in combat (full unless the Situation says), not the
+        // moment the save was written (Atlantia: 0 or 100 stacks, x4 on the damage between two saves).
+        let worn = |src: &[SourceLine], tag: &str| src.iter().filter(|s| s.tag == tag).map(|s| s.value).sum::<f64>();
+        // Crimson Thirst: "+15% life steal chance" a copy.
+        let thirst = copies(worn(&src, "EasyRPG.Items.Modifiers.CrimsonThirst"));
+        if thirst > 0 {
+            put(&mut src, "monogram CrimsonThirst", [("EasyRPG.Attributes.DamageSystem.Damage.LifeStealChance%".to_string(), 0.15 * thirst as f64)]);
+        }
+        if b.status_effects.is_none() {
+            let stacks = |max: i64| b.situation.bloodlust_stacks.unwrap_or(max).clamp(0, max);
+            let max = combat::BLOODLUST_MAX + 10 * copies(worn(&src, combat::BLOODLUST_EXTRA_TAG)) as i64;
+            if worn(&src, combat::BLOODLUST_TAG) > 0.0 {
+                status.insert("Buff_Bloodlust".into(), stacks(max));
+                notes.push(format!("Bloodlust worn: {} stacks in combat (Situation bloodlust_stacks; the save had {})", stacks(max), ch.status_effects.iter().find(|(r, _)| r == "Buff_Bloodlust").map(|(_, n)| *n).unwrap_or(0)));
+            }
+            if worn(&src, combat::DRAW_LIFE_TAG) > 0.0 {
+                status.insert("Buff_Life".into(), stacks(combat::BLOODLUST_MAX));
+            }
+        }
+        // Buff_Life has no attribute in DT_StatusEffects: Draw Life's text gives +1.5 % max health a stack (its own
+        // factor, inferred), and
+        // MoreLife.<X> +0.05 % a stack for every 50 of X (the copies of Draw Life do not add, inferred).
+        if let Some(n) = status.get("Buff_Life").copied().filter(|n| *n > 0) {
+            let chars = b.characteristics.as_ref().unwrap_or(&ch.characteristics);
+            let more: f64 = chars
+                .iter()
+                .map(|(k, v)| {
+                    let short = k.rsplit('.').next().unwrap_or(k);
+                    copies(worn(&src, &format!("EasyRPG.Items.Modifiers.Bloodlust.MoreLife.{short}"))) as f64 * (v / 50.0).floor() * combat::MORE_LIFE_PER_50
+                })
+                .sum();
+            put(&mut src, "status Buff_Life (Draw Life)", [(stats::LIFE_STACKS_PCT.to_string(), n.min(combat::BLOODLUST_MAX) as f64 * (combat::LIFE_PER_STACK + more))]);
+        }
         for (row, n) in &status {
             if let Some(s) = gd.status(row) {
                 let n = (*n).clamp(0, s.max_stack.max(1)) as f64;
@@ -524,15 +637,47 @@ impl<'g> Planner2<'g> {
                             "StoredFire" => k.stored_fire += 1,
                             _ => {}
                         }
-                        notes.push(format!("Sigil tree answers ({sigil}): their behaviours are in the combat code, not counted"));
                     }
                     None => notes.push(format!("Sigil tree {sigil}: answer {a} not in DT_SigilTrees")),
                 }
             }
         }
+        // Hits a fire lands (DT_SigilTrees texts and the answers' points).
+        let mut volleys: BTreeMap<String, Volley> = BTreeMap::new();
+        for t in &gd.sigil_trees {
+            let st = ch.sigil_trees.iter().find(|(k, _)| k.eq_ignore_ascii_case(&t.sigil)).map(|(_, v)| v);
+            let v = combat::volley(&t.sigil, Some(t), st);
+            if st.is_some() {
+                notes.push(format!(
+                    "Sigil {}: {:.2} hits a fire ({:?}); answers counted: {}; not counted: {}",
+                    t.sigil,
+                    v.hits,
+                    v.reach,
+                    if v.counted.is_empty() { "none".into() } else { v.counted.join(", ") },
+                    if v.skipped.is_empty() { "none".into() } else { v.skipped.join(", ") }
+                ));
+            }
+            volleys.insert(t.sigil.clone(), v);
+        }
         // The oath of the stance in play.
         let oath = b.oaths.get(&stance).or_else(|| ch.oaths.get(&stance)).cloned();
+        // Mastery level: the situation's when set, else (27229859 on) the save's stance XP on the native curve.
+        let save_mastery = gd.mastery.as_ref().and_then(|m| Some(m.level_from_xp(*ch.stance_xp.get(&stance)?))).unwrap_or(0);
+        let level = if b.situation.oath_mastery > 0 { b.situation.oath_mastery } else { save_mastery };
         let mut mastery = 0;
+        let mut paragon = 0;
+        if let Some(m) = gd.mastery.as_ref().filter(|_| level > 0) {
+            // Bonus builder 0x513ede0: from level 1, tree full or not.
+            mastery = level;
+            let mut tags = vec![(ENDLESS_DAMAGE_TAG.to_string(), m.damage_per_level * level as f64)];
+            if !A::RANGED_STANCES.contains(&stance) {
+                tags.push((BASE_ARMOR_TAG.to_string(), m.armour_per_level * level as f64));
+            }
+            put(&mut src, "oath mastery", tags);
+            if b.situation.oath_mastery <= 0 {
+                notes.push(format!("Oath Mastery {level}: from the save's stance XP"));
+            }
+        }
         if let Some(o) = &oath {
             match gd.oath(&o.subclass) {
                 Some(tree) => {
@@ -550,22 +695,28 @@ impl<'g> Planner2<'g> {
                         notes.push(format!("Oath state chooses {c} on a Sigil Insight node: a modifier choice from before build 27181205, ignored"));
                     }
                     if view.full() {
-                        mastery = b.situation.oath_mastery.max(0);
-                    } else if b.situation.oath_mastery > 0 {
-                        notes.push("Oath Mastery ignored: the oath tree is not full".into());
+                        paragon = level;
+                        if gd.mastery.is_none() {
+                            mastery = level;
+                        }
+                    } else if level > 0 {
+                        notes.push(if gd.mastery.is_some() { "Paragon ignored: the oath tree is not full".into() } else { "Oath Mastery ignored: the oath tree is not full".into() });
                     }
                 }
                 None => notes.push(format!("Unknown oath {}", o.subclass)),
             }
         }
         Ok(Prepared {
-            input: StatInput { level: ch.level, stance, tags: src.iter().map(|s| (s.tag.clone(), s.value)).collect(), paragon: mastery, heart_stoneskin: b.situation.heart_stoneskin.max(0) },
+            input: StatInput { level: ch.level, stance, tags: src.iter().map(|s| (s.tag.clone(), s.value)).collect(), paragon, heart_stoneskin: b.situation.heart_stoneskin.max(0), campaign: ch.best_rupture },
             sources: src,
             oath,
             cards,
             mastery,
             distance: b.situation.distance,
             kits,
+            volleys,
+            oathwords,
+            situation: b.situation.clone(),
             notes,
         })
     }
@@ -576,16 +727,43 @@ impl<'g> Planner2<'g> {
     }
 
     /// Damage of a build without the stat view and assumption lines: what the optimizer measures many times.
-    pub(super) fn quick_dps(&self, b: &BuildInput2) -> Result<Dps2> {
+    pub(super) fn quick_dps(&self, b: &BuildInput2) -> Result<(Dps2, Derived)> {
         let p = self.prepare(b)?;
-        Ok(self.measure(&p, &mut Vec::new()).dps)
+        let m = self.measure(&p, &mut Vec::new());
+        Ok((m.dps, m.stats.derived))
     }
 
     fn measure(&self, p: &Prepared, notes: &mut Vec<String>) -> Measure {
         let gd = self.game;
         let stats = stats::compute(gd, &p.input);
         let oath = p.oath.as_ref().and_then(|o| gd.oath(&o.subclass).map(|tree| OathView { tree, state: o }));
-        let input = DpsInput { stats: &stats, oath, cards: dps::card_effects(gd, &p.cards), mastery: p.mastery, stance: p.input.stance, distance: p.distance, kits: p.kits.clone() };
+        let mut cards = dps::card_effects(gd, &p.cards);
+        let n = |id: &str| p.cards.get(id).copied().unwrap_or(0).max(0);
+        // Unbroken (R-PRISTINE): +20 % damage while health is high, a Situation condition.
+        if n("R-PRISTINE") > 0 && !p.situation.low_health {
+            cards.more *= 1.0 + combat::PRISTINE_DAMAGE;
+        }
+        let has = |tag: &str| stats.attributes.get(tag).is_some_and(|v| *v > 0.0);
+        let picks: Vec<String> = oath.as_ref().map(|o| ["Primary", "Secondary"].iter().filter_map(|s| o.pick("Attack", s)).collect()).unwrap_or_default();
+        let army = combat::army(gd, &picks.iter().map(String::as_str).collect::<Vec<_>>(), has);
+        // Warlord's Banner (R-BANNER): minions +15 % while 3 of them stand (2 with all 4).
+        let standing: i64 = army.iter().map(|a| a.count).sum();
+        let banner = if n("R-BANNER") > 0 && standing >= if n("R-BANNER") >= 4 { 2 } else { 3 } { 1.0 + combat::BANNER_DAMAGE } else { 1.0 };
+        let input = DpsInput {
+            stats: &stats,
+            oath,
+            cards,
+            mastery: p.mastery,
+            stance: p.input.stance,
+            distance: p.distance,
+            kits: p.kits.clone(),
+            volleys: p.volleys.clone(),
+            targets: p.situation.targets.max(1.0),
+            army,
+            minion_more: banner,
+            oathwords: p.oathwords.clone(),
+            high_health: !p.situation.low_health,
+        };
         let dps = dps::compute(gd, &input, notes);
         Measure { stats, dps }
     }
@@ -707,16 +885,25 @@ impl<'g> Planner2<'g> {
                     .filter_map(|(index, it)| {
                         let it = it.as_ref()?;
                         let row = gd.items.get(&it.row);
+                        let slots = row.map(|r| r.slots.clone()).unwrap_or_default();
+                        let weapon = row.is_some_and(|r| r.stance.is_some());
+                        let view = self.item_view(it, None);
+                        let donor = super::runeforge::can_donate(it.rarity, weapon, &slots);
+                        let movable = if donor { view.attributes.iter().filter(|a| super::runeforge::movable(gd, &a.tag)).cloned().collect() } else { Vec::new() };
+                        let move_target = super::runeforge::can_receive(it.rarity, weapon, &slots);
                         Some(InvItem2 {
                             index,
-                            item: self.item_view(it, None),
+                            item: view,
                             amount: it.amount,
                             locked: it.locked,
                             inherent: it.inherent.clone(),
                             pools: it.pools.clone(),
-                            slots: row.map(|r| r.slots.clone()).unwrap_or_default(),
-                            weapon: row.is_some_and(|r| r.stance.is_some()),
+                            slots,
+                            weapon,
                             stance: row.and_then(|r| r.stance),
+                            donor,
+                            movable,
+                            move_target,
                         })
                     })
                     .collect();
@@ -757,6 +944,25 @@ pub fn list_saves(dir: &Path) -> Result<Vec<SaveEntry>> {
 /// level + 1 with their one Scarab point, so the level count goes on past 200.
 fn available_skill_points(ch: &Character) -> i64 {
     1 + ch.skill_points.max(ch.level - 1) + ch.scarab_skill_points
+}
+
+struct Earned {
+    core: i64,
+    outer: i64,
+}
+
+/// Skill points and outer points earned. With an outer tree (`last` = its last skill point level), skill points
+/// stop there and each level past it gives an outer point; a save with no outer node that spends more skill
+/// points than that predates the outer tree, and keeps the old count.
+fn earned_points(ch: &Character, last: Option<i64>, core_spent: i64, outer_spent: i64) -> Earned {
+    let old = available_skill_points(ch);
+    let Some(last) = last else { return Earned { core: old, outer: 0 } };
+    let core = 1 + (ch.level - 1).min(last - 1).max(0) + ch.scarab_skill_points;
+    let outer = (ch.level - last).max(0);
+    if outer_spent == 0 && core_spent > core {
+        return Earned { core: old, outer: 0 };
+    }
+    Earned { core, outer }
 }
 
 pub fn stance_name(stance: u8) -> &'static str {
@@ -837,11 +1043,13 @@ mod tests {
                 assert!(!st.dps.sigils.is_empty());
             }
             // Saved in town with full bars: the save's energy is the max energy, its health the max health
-            // (within the fitted level bonus).
-            if ch.energy > 0.9 * d.max_energy {
+            // (within the fitted level bonus). A save written mid-fight has a bar refilling (114.7 of 120 energy
+            // with a third of the health): both bars must look full before either is checked.
+            let full = ch.energy > 0.9 * d.max_energy && ch.health > 0.9 * d.max_health;
+            if full {
                 assert!((d.max_energy - ch.energy).abs() < 0.01 * ch.energy, "max energy");
             }
-            if ch.health > 0.9 * d.max_health {
+            if full {
                 assert!((d.max_health - ch.health).abs() < 0.03 * ch.health, "max health");
             }
             let probes = [Probe2::Plain("EasyRPG.Attributes.Base.Damage".into(), 10.0), Probe2::Plain("EasyRPG.Attributes.Base.MaxHealth".into(), 100.0)];

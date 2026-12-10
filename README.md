@@ -263,6 +263,24 @@ The "Inventory" button lists the character's bag (`<id>.sav`, `InventoryItems`) 
   sets one). The gain is the change of the objective (~15 ms per item). "Try in the build" puts the item's stats in its
   slot.
 - `cargo run --release -p dr-cli --example stash -- <save.sav> [n]` lists the tabs and evaluates the first n items.
+- **Filter (v2)**: equipment types (weapon family or armour slot) and stats, across every container. The stat list
+  only shows the stats of the checked types, with the number of items that carry each. The stats a Move can carry
+  are listed first (⇄).
+- **Runeforge Move (v2)**: the game moves one flat line from a Unique or Flawless armour or jewellery piece (destroyed)
+  onto a legendary one, but it does not say which lines can move. `dr-core/src/v2/runeforge.rs` applies the rules read
+  in the exe:
+  - only 7 stats move: Damage, Armor, Max Health, Max Energy, Health Regeneration, Energy Regeneration, Life Steal;
+  - no percentage, chance, crit or multiplier line moves, and no fixed affix;
+  - the target is a legendary armour or jewellery piece, not the Heart or the Pet;
+  - each move onto the same legendary costs one more Ancestral rune (`LineMoves` + 1, before the forge's discount).
+
+  The "Move" list shows the donors, best first. Each tile has a dot:
+  - the number is how many lines can move;
+  - blue means 1 line, green 2 or more;
+  - gold means an exceptional line, lucky or at least 1.5 × the median of the same stat;
+  - ★ marks the best donor.
+
+  `cargo run --release -p dr-cli --example v2_moves -- <save.sav>` prints the same list.
 
 ## Progression history
 
@@ -320,6 +338,23 @@ To log every hit and calibrate an offhand ability:
    `research/validation/live-<date>/` and removes UE4SS.
 4. Run `python3 tools/validate/damagelog.py research/validation/live-<date>/DRDamageLog.csv`. Per causer class it gives
    instances, hits per instance, procs, hits per proc and time between procs: the numbers `proc_hits` needs.
+
+### Hits per cast on UE 5.8 builds (DRHitLog)
+
+DRDamageLog hooks the UE 5.3 training dummy, which the 5.8 builds no longer ship. The v2 engine counts one hit per
+attack cast (`HITS_PER_CAST`), and reads the hits per sigil fire from the sigil tree texts (`combat.rs`). The
+projectiles, pierce and ticks of attacks are still missing, and the minions' base damage is inferred. DRHitLog measures them:
+
+1. The mod scans the loaded UFunctions 20 s after spawn. It hooks every damage-like function of a DR native class or
+   of a game blueprint, and lists the DR functions in `ue4ss/DRHitLog-functions.txt`.
+2. Ability blueprints load on first use. Cast each attack and sigil once, then press Ctrl+F7 to hook their functions.
+3. Play normally. Single-target tests are not needed. Ctrl+F8 cuts the log into segments, for example before a boss.
+   Ctrl+F9 pauses.
+4. Run `python3 tools/validate/hitlog.py <DRHitLog.jsonl> [--fields]`. Per function and segment it gives calls, calls
+   per second and parameter sums. It also groups every object field ("Class Name") by class:
+   - live instances, calls per instance (hits per projectile or sigil actor);
+   - distinct targets per instance (pierce or area);
+   - each class's share of the damage fields. Minions, sigils and attacks are told apart by their causer class.
 
 ## Build tools (what the app does)
 

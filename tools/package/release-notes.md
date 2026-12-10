@@ -1,28 +1,35 @@
-## Season 0 "Utter Chaos": first planner version for the new game (work in progress)
+## 0.3.6: hits per sigil fire, minions, runes, Runeforge Move
 
-The season patch moved Dwarven Realms to Unreal Engine 5.8 and rewrote its stat code in C++. The planner's old
-engine ran the game's blueprint code, which no longer exists. This version adds a new engine, written from the
-game's data and its native code, for game builds 27085696 and later (tested up to 27181205).
+Season 0 engine (game builds 27085696 and later, tested up to 27286037, the 10 December patch). Still a work in
+progress.
 
-**This version is not finished.** What works:
+**DPS: new sources counted**
 
-- the season character: equipment and item editing (lines, runes, monograms), stats panel, oath tree with sigil
-  choices, rupture cards, elven tree, main tree;
-- DPS by attack and by sigil, with the sigil charge rules from the game code (charges per hit, charges needed
-  per sigil, fire ceilings, linked attack vs basic swing);
-- **Best build**: searches oaths, oath points, sigils and tree choices for the weapons you own, ranks them on
-  DPS or boss DPS, shows the rotation, and loads any result as a what-if;
-- a "Distance" setting (near / far) for the Close Quarters / Long Shot bonuses.
+- **Sigil volleys.** A sigil fire was counted as one hit. The planner now reads each sigil's real number of hits
+  from its sigil tree, and adds the answers you picked (ranks from your save). Area sigils hit every enemy in range:
+  set the number of enemies in "Situation".
+- **Necromancer army.** The minions of your oath attacks, from the game's minion groups, with their attack interval
+  and damage share. A minion's base damage is not known yet: the planner uses your hit.
+- **Runes.** Common rune words, Ancestral and Forgefather lines, and the oathwords that change sigil charge
+  (Rapid Rite, Thane's Verdict, Anvil Cadence, Brawler's Due, Steady Aim, Hale Oath).
+- **Monograms and cards.** Bloodlust and Life stacks at full in combat, Runelight, Crimson Thirst, Unbroken
+  (R-PRISTINE, off with "low health") and Warlord's Banner.
 
-Not counted yet (the app lists them in its notes): some oath capstone effects, rune words and oathwords, Void
-and minion charge, Overcrit, Sigil Insight points. Rankings that rely mostly on sigil fires should be checked in
-game before you rebuild a character. Please report wrong numbers in the issues, with the game build and the
-value shown in game.
+**Inventory**
 
-Characters from before the season (game build 24115719) still open with the old engine.
+- **Filter** by equipment type (Scythe, Body, Bracers…) and by stats, across the bag and every stash. The stat list
+  follows the checked types and gives the number of items for each stat.
+- **Runeforge Move.** The game does not say which lines can move, so the planner shows it:
+  - only 7 flat stats move: Damage, Armor, Max Health, Max Energy, Health Regeneration, Energy Regeneration,
+    Life Steal (no %, chance, crit or multiplier);
+  - "Move" lists the Unique and Flawless donors, best first. A dot on each item gives how many of its lines can move.
+    Gold means a lucky or exceptional line, and ★ marks the best donor;
+  - the legendary targets show the cost of their next move in Ancestral runes (before the forge's discount).
 
-**After installing:** open "Game data". The new game needs new mappings and a new extraction: install the
-generator, start the game and load a character, close it, remove the generator, then extract.
+Not counted yet: weapon attack projectiles and ticks, minion buffs, Element and Deep rune words, sigil answers that
+depend on kills, dashes or health. The app lists them in its notes.
+
+**After installing:** if the game was updated, open "Game data" and extract again.
 
 ## Install (Windows 10/11)
 
