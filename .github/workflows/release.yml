@@ -3,7 +3,9 @@
 # - `platform` builds one system only, or all three.
 # - `tag`: the installers are attached to that release (a draft is created when missing), to check and
 #   publish by hand. Without it they are only kept as workflow artifacts.
-# The Windows installers are usually built locally instead: tools/package/release-windows.sh --release.
+# Releases are built locally instead (tools/package/release.sh: Windows and Linux on the maintainer's PC, faster).
+# This workflow stays for macOS, which needs a Mac, and as a fallback. It signs the updater bundles with the
+# repository secrets TAURI_SIGNING_PRIVATE_KEY[_PASSWORD]; they must hold ~/.tauri/dr-planner.key and its password.
 # The tag must match the version in app/src-tauri/tauri.conf.json and Cargo.toml.
 name: Release
 

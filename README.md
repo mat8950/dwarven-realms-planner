@@ -128,24 +128,41 @@ The app's folders:
 
 ### How the installers are built
 
-A release is the tag `v<version>`, with the version of `Cargo.toml` and `app/src-tauri/tauri.conf.json`. It starts
-as a draft: check it and publish it by hand.
+A release is the tag `v<version>`. The version must be the same in `Cargo.toml`, `app/package.json` and
+`app/src-tauri/tauri.conf.json`. Everything is built on the maintainer's Linux PC, which is faster than GitHub
+Actions, then sent to GitHub:
 
-- **Windows, built on a Linux PC**: `tools/package/release-windows.sh --release` builds the installer (`-setup.exe`)
-  and its updater signature, then attaches them to the release (the portable zip is no longer published). HEAD must be
-  committed and pushed. Without `--release` it only builds, into `target/windows/`. It needs the Rust target
-  `x86_64-pc-windows-msvc`, [cargo-xwin](https://github.com/rust-cross/cargo-xwin), and Docker: the extractor builds
-  in Docker when no .NET SDK is installed, and the installer uses `tools/package/bin/makensis` (NSIS in a Debian
-  container) when NSIS is not installed.
-- **Updater**: every bundle is signed with the project's updater key. Locally it is read from
-  `~/.tauri/dr-planner.key` and `~/.tauri/dr-planner.password`; on GitHub from the repository secrets
-  `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Once every system is in the release, run
-  `tools/package/update-manifest.sh v<version>`: it writes the release's `latest.json`, which the installed apps read.
-- **Linux and macOS, on GitHub**: `.github/workflows/release.yml` builds them with
-  [tauri-action](https://github.com/tauri-apps/tauri-action) on Ubuntu 22.04 and macOS (arm64) runners. Run it by
-  hand: `gh workflow run release.yml -f platform=linux -f tag=v0.1.0`, the same with `platform=macos`. Without
-  `tag`, the installers are only kept as workflow artifacts. `platform=windows` builds the Windows installers there
-  too.
+    tools/package/release.sh             # build Windows and Linux, fill the draft release, write latest.json
+    tools/package/release.sh --publish   # the same, then publish: the installed apps offer the update
+
+`release.sh` does the following steps:
+
+1. It checks the versions, checks that the tree is committed, and pushes HEAD. The release names the commit it
+   was built from.
+2. **Windows**: `tools/package/release-windows.sh` builds the installer (`-setup.exe`) and its updater signature
+   into `target/windows/`. It needs:
+   - the Rust target `x86_64-pc-windows-msvc`;
+   - [cargo-xwin](https://github.com/rust-cross/cargo-xwin);
+   - Docker. The extractor builds in Docker when no .NET SDK is installed. The installer uses
+     `tools/package/bin/makensis` (NSIS in a Debian container) when NSIS is not installed.
+3. **Linux**: `tools/package/build-linux.sh` builds the AppImage (and its signature), the `.deb` and the `.rpm`
+   into `target/linux/`. The build runs in an Ubuntu 22.04 container (`tools/package/linux.Dockerfile`, built once).
+   An AppImage only runs on systems whose glibc is at least as new as the build machine's, so a build on a rolling
+   distribution would not start on most players' systems.
+4. It creates or updates the draft release `v<version>`. Its notes come from `tools/package/release-notes.md`, and
+   files with the same name are replaced.
+5. `tools/package/update-manifest.sh` writes the release's `latest.json` from the `.sig` files. The installed apps
+   read it to find updates.
+6. With `--publish`, the release becomes the latest one. Without it, the release stays a draft to check.
+
+Other options:
+- `--skip-build` uploads what `target/windows` and `target/linux` already hold.
+- `--macos` also builds macOS. A Mac is needed, so this build runs on GitHub (`.github/workflows/release.yml`, on
+  the macOS arm64 runner). `release.sh` waits for it before it writes `latest.json`.
+
+**Updater key**: every bundle is signed with the project's updater key. Locally it is read from
+`~/.tauri/dr-planner.key` and `~/.tauri/dr-planner.password`. On GitHub it is read from the repository secrets
+`TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, which must hold the same key and password.
 
 `.github/workflows/ci.yml` checks every push: UI types (`npm run check`), translations (`tests/i18n-check.mjs`),
 UI build and `cargo test --workspace`.

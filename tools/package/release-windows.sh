@@ -1,12 +1,9 @@
 #!/usr/bin/env bash
 # Builds the Windows installer (setup.exe, the only Windows download) on this Linux PC.
-#   tools/package/release-windows.sh            build only, into target/windows/
+#   tools/package/release-windows.sh            build only, into target/windows/ (what tools/package/release.sh runs)
 #   tools/package/release-windows.sh --release  also attach both to the GitHub release v<version>
 #                                               (created as a draft when missing; publish it by hand)
-# The Linux and macOS installers come from GitHub Actions, into the same release:
-#   gh workflow run release.yml -f platform=linux -f tag=v<version>
-#   gh workflow run release.yml -f platform=macos -f tag=v<version>
-# Then, once every system is in the release: tools/package/update-manifest.sh v<version> (the updater's latest.json).
+# A full release (Windows and Linux built here, latest.json, publication) is tools/package/release.sh.
 # Needs: rustup target x86_64-pc-windows-msvc, cargo-xwin, and Docker (or dotnet for the extractor,
 # makensis for the installer). The setup is signed for the updater with the project's key: ~/.tauri/dr-planner.key
 # and its password in ~/.tauri/dr-planner.password (or TAURI_SIGNING_PRIVATE_KEY[_PASSWORD] already set).
