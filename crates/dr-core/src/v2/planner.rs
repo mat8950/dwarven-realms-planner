@@ -138,7 +138,7 @@ pub struct Situation2 {
     /// Bloodlust and Life stacks in combat; `None`: full (100, +10 a copy of ExtraStacks) when the monogram is worn.
     #[serde(default)]
     pub bloodlust_stacks: Option<i64>,
-    /// Health below Unbroken's threshold (R-PRISTINE: above 90 %, 75 % with all 4), so its +20 % is off.
+    /// Health below Unbroken's threshold (R-PRISTINE: above 90 %, 75 % with all 4), so its +20 % a copy is off.
     #[serde(default)]
     pub low_health: bool,
 }
@@ -739,9 +739,10 @@ impl<'g> Planner2<'g> {
         let oath = p.oath.as_ref().and_then(|o| gd.oath(&o.subclass).map(|tree| OathView { tree, state: o }));
         let mut cards = dps::card_effects(gd, &p.cards);
         let n = |id: &str| p.cards.get(id).copied().unwrap_or(0).max(0);
-        // Unbroken (R-PRISTINE): +20 % damage while health is high, a Situation condition.
+        // Unbroken (R-PRISTINE): +20 % damage a copy while health is high, a Situation condition. The 13 December
+        // patch: "Unbroken's buff now shows your real bonus for the copies you hold (+40%, +60%, +80%)".
         if n("R-PRISTINE") > 0 && !p.situation.low_health {
-            cards.more *= 1.0 + combat::PRISTINE_DAMAGE;
+            cards.more *= 1.0 + combat::PRISTINE_DAMAGE * n("R-PRISTINE") as f64;
         }
         let has = |tag: &str| stats.attributes.get(tag).is_some_and(|v| *v > 0.0);
         let picks: Vec<String> = oath.as_ref().map(|o| ["Primary", "Secondary"].iter().filter_map(|s| o.pick("Attack", s)).collect()).unwrap_or_default();
@@ -763,6 +764,11 @@ impl<'g> Planner2<'g> {
             minion_more: banner,
             oathwords: p.oathwords.clone(),
             high_health: !p.situation.low_health,
+            surge: match n("R-SURGE") {
+                0 => 0,
+                1..=3 => 1,
+                _ => 2,
+            },
         };
         let dps = dps::compute(gd, &input, notes);
         Measure { stats, dps }

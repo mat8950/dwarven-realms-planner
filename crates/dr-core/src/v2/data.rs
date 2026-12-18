@@ -342,6 +342,9 @@ pub struct HookEffectRow {
     pub damage_scale: f64,
     pub fixed_multiplier: f64,
     pub max_active: i64,
+    /// `SummonMinion`: the DT_MinionInfo row it calls, and how long each one stands.
+    pub minion_row: String,
+    pub seconds: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -603,10 +606,21 @@ impl MasteryBalance {
 /// (final = Skill x steps x 2 x SigilBaseScale, 0x4c4c960) and `AttackChargeScale` the charge a weapon attack gives
 /// its own sigil (0x4c3f240). The code keeps a value only if it is finite and at least 1 (getters 0x4e81b90,
 /// 0x4e6d6d0), else 1.
+///
+/// Build 27444596 (15 Dec patch, "Sigils now charge by the time an attack takes") drops `AttackChargeScale` for
+/// `ChargePerAttackSecond` (double at +0x48, getter 0x4ed5220: kept if finite and above 0, else 1.36): a weapon
+/// attack's charge is that x the seconds it takes (0x4c59e20, computed when the loadout is set: the montage up
+/// to FinishAbility / (RateScale x (InPlayRate + attack speed when the attack is affected by it)), 1 when that
+/// time is not above 0).
+/// Code default of `ChargePerAttackSecond` (0x8a60ff8).
+pub const CHARGE_PER_ATTACK_SECOND_DEFAULT: f64 = 1.36;
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct SigilBalance {
     pub base_scale: BTreeMap<String, f64>,
     pub attack_charge_scale: BTreeMap<String, f64>,
+    /// `ChargePerAttackSecond` when the build has it (`None` before 27444596: the AttackChargeScale rule).
+    pub charge_per_attack_second: Option<f64>,
 }
 
 impl SigilBalance {
@@ -620,6 +634,16 @@ impl SigilBalance {
 
     pub fn attack_charge_scale(&self, attack: &str) -> f64 {
         Self::scale(&self.attack_charge_scale, attack)
+    }
+
+    /// Charge a weapon attack gives its own sigil: `ChargePerAttackSecond` x its seconds (1 when they are not
+    /// above 0) on builds that have it, else its `AttackChargeScale`.
+    pub fn attack_charge(&self, attack: &str, seconds: f64) -> f64 {
+        match self.charge_per_attack_second {
+            Some(per_second) if seconds > 0.0 => per_second * seconds,
+            Some(_) => 1.0,
+            None => self.attack_charge_scale(attack),
+        }
     }
 }
 
@@ -827,7 +851,10 @@ impl GameData2 {
                 })
                 .collect()
         };
-        SigilBalance { base_scale: rows("SigilBaseScale"), attack_charge_scale: rows("AttackChargeScale") }
+        // The getter's floor: a value not finite or not above 0 reads as the code default.
+        let charge_per_attack_second = (!self.config_values("DRBalanceSigils", "ChargePerAttackSecond").is_empty())
+            .then(|| self.config_f64("DRBalanceSigils", "ChargePerAttackSecond").filter(|v| v.is_finite() && *v > 0.0).unwrap_or(CHARGE_PER_ATTACK_SECOND_DEFAULT));
+        SigilBalance { base_scale: rows("SigilBaseScale"), attack_charge_scale: rows("AttackChargeScale"), charge_per_attack_second }
     }
 
     fn read_charge_gates(&self) -> ChargeGates {
@@ -1092,6 +1119,8 @@ impl GameData2 {
                         damage_scale: e["DamageScale"].as_f64().unwrap_or(0.0),
                         fixed_multiplier: e["FixedMultiplier"].as_f64().unwrap_or(0.0),
                         max_active: e["MaxActive"].as_i64().unwrap_or(0),
+                        minion_row: e["MinionRow"]["RowName"].as_str().unwrap_or_default().to_string(),
+                        seconds: e["Seconds"].as_f64().unwrap_or(0.0),
                     })
                     .collect();
                 self.hooks.insert(key, effects);
@@ -1365,5 +1394,17 @@ mod tests {
         let b = gd.read_sigil_balance();
         assert_eq!((b.base_scale("Vortex"), b.base_scale("Spark"), b.base_scale("ArcaneOrb")), (4.67, 1.0, 1.0));
         assert_eq!((b.attack_charge_scale("Fist_GroundPound"), b.attack_charge_scale("Bow_InfusedArrow")), (1.46, 1.0));
+        assert_eq!((b.charge_per_attack_second, b.attack_charge("Fist_GroundPound", 2.0)), (None, 1.46));
+    }
+
+    #[test]
+    fn charge_per_attack_second_scales_the_attack_time() {
+        let mut gd = GameData2::for_tests();
+        parse_ini("[/Script/DwarvenRealms.DRBalanceSigils]\nChargePerAttackSecond=1.36\n", &mut gd.config);
+        let b = gd.read_sigil_balance();
+        assert_eq!((b.attack_charge("Bow_InfusedArrow", 2.0), b.attack_charge("Bow_InfusedArrow", 0.0)), (2.72, 1.0));
+        let mut gd = GameData2::for_tests();
+        parse_ini("[/Script/DwarvenRealms.DRBalanceSigils]\nChargePerAttackSecond=-1\n", &mut gd.config);
+        assert_eq!(gd.read_sigil_balance().charge_per_attack_second, Some(CHARGE_PER_ATTACK_SECOND_DEFAULT));
     }
 }

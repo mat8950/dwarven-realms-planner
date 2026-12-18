@@ -146,6 +146,9 @@ pub struct AttackDps2 {
     /// Damage of oath hooks per cast (spawned attacks: Falling Blade, planted swords...).
     pub extra: f64,
     pub extra_boss: f64,
+    /// Dark Orbit's part of `extra` before its cap of 3 orbits (applied once the cast rate is known).
+    #[serde(skip)]
+    pub orbit: f64,
     pub casts_per_sec: f64,
     pub dps: f64,
     pub dps_boss: f64,
@@ -205,6 +208,8 @@ pub struct Dps2 {
     pub sigils: Vec<SigilDps>,
     /// The army the attacks keep up (DT_MinionGroups), each line's damage per second.
     pub minions: Vec<MinionDps>,
+    /// Other procs (Stormheart's crackle), each line's damage per second.
+    pub procs: Vec<MinionDps>,
     /// Weapon hit of the player (Flat x More x (1 + Choice) x (1 + Endless), average crit), what attacks multiply.
     pub player_hit: f64,
     /// Rotation: share of the time spent in weapon attacks and in basic swings.
@@ -237,6 +242,8 @@ pub struct DpsInput<'a> {
     pub oathwords: Vec<String>,
     /// Health above 80 % (Hale Oath) and 90 % (Unbroken), from the Situation.
     pub high_health: bool,
+    /// Attacks a sigil fire boosts by Sigil Surge (R-SURGE): 0 without the card, 1, or 2 with all 4.
+    pub surge: u8,
 }
 
 /// Where a hit lands for `DistanceProcsDamage_Near` (within 5 m) and `DistanceProcsDamage` (past 6 m): a
@@ -339,7 +346,8 @@ pub fn compute(gd: &GameData2, inp: &DpsInput, notes: &mut Vec<String>) -> Dps2 
             // Runelight: the secondary attack spends the runes the hits lit, +15 % each, 7 at most (taken full).
             let runelight = if *slot == "Secondary" && g(combat::RUNELIGHT_TAG) > 0.0 { 1.0 + combat::RUNELIGHT_PER_RUNE * combat::RUNELIGHT_RUNES } else { 1.0 };
             let hit = player_hit * a.damage_mult * (a.damage_mult + distance) * a.oath_cast_scale * heavy_hand * runelight * (1.0 + bonus) * A::HITS_PER_CAST;
-            let extra = inp.oath.as_ref().map(|o| hook_damage(gd, o, &a.id, player_hit, hit)).unwrap_or(0.0);
+            let orbit = inp.oath.as_ref().map(|o| combat::dark_orbit(gd, o, &a.id, hit)).unwrap_or(0.0);
+            let extra = inp.oath.as_ref().map(|o| hook_damage(gd, o, &a.id, player_hit, hit)).unwrap_or(0.0) + orbit;
             AttackDps2 {
                 id: a.id.clone(),
                 name: a.name.clone(),
@@ -353,6 +361,7 @@ pub fn compute(gd: &GameData2, inp: &DpsInput, notes: &mut Vec<String>) -> Dps2 
                 hit_boss: hit * boss,
                 extra,
                 extra_boss: extra * boss,
+                orbit,
                 ..Default::default()
             }
         })
@@ -374,7 +383,8 @@ pub fn compute(gd: &GameData2, inp: &DpsInput, notes: &mut Vec<String>) -> Dps2 
     };
 
     // Sigils (CHARGE-27112094 Q3, confirmed): a cast charges once, on its first hit. A basic swing gives 0.5 to
-    // each sigil, an attack 1 x AttackChargeScale to its own line's sigil and its Mastery share to the other;
+    // each sigil, an attack 1 x its charge (AttackChargeScale, or ChargePerAttackSecond x its seconds since
+    // 27444596) to its own line's sigil and its Mastery share of it to the other;
     // charge speed multiplies the gain, its bonus capped at +100 % (the excess becomes sigil damage).
     let ow = |r: &str| inp.oathwords.iter().any(|o| o == r);
     // Hale Oath: "Above 80% health, your sigils charge 20% faster" (taken into the charge speed and its cap).
@@ -412,7 +422,16 @@ pub fn compute(gd: &GameData2, inp: &DpsInput, notes: &mut Vec<String>) -> Dps2 
             Some((s, unit))
         })
         .collect();
-    let charge_scale = |action: &str| attack_rows.iter().find(|(slot, _)| slot.to_lowercase() == action).map(|(_, a)| gd.sigil_balance.attack_charge_scale(&a.id)).unwrap_or(1.0);
+    // Charge of an attack (0x4c46820): `ChargePerAttackSecond` x its seconds since 27444596, its
+    // AttackChargeScale before.
+    let charge_scale = |action: &str| {
+        attack_rows
+            .iter()
+            .zip(&attacks)
+            .find(|((slot, _), _)| slot.to_lowercase() == action)
+            .map(|((_, a), dps)| gd.sigil_balance.attack_charge(&a.id, dps.cast_time))
+            .unwrap_or(1.0)
+    };
     let charges = |action: &str, sigil: &str| -> f64 {
         charge_factor
             * match action {
@@ -423,6 +442,27 @@ pub fn compute(gd: &GameData2, inp: &DpsInput, notes: &mut Vec<String>) -> Dps2 
             + extra_charge
     };
 
+    let warband = 1.0 + combat::WARBAND_DAMAGE * copies(g(combat::WARBAND_TAG)) as f64;
+    let minion_bonus = (1.0 + g(combat::MINION_DAMAGE_TAG)) * warband * inp.minion_more;
+    // Minions an attack's end summons (Ossuary): the rotation counts them as their own variable, a stay's damage
+    // each, at most one stay per cast and MaxActive / Seconds stays per second.
+    let summons = summons(gd, inp, &attacks, player_hit, minion_bonus);
+    let mut bonuses: Vec<Bonus> = summons
+        .iter()
+        .map(|s| Bonus { action: s.attack, per_use: s.per_cast, cap: if s.seconds > 0.0 { s.max / s.seconds } else { 0.0 }, value: s.seconds * s.attacks_per_sec * s.hit })
+        .collect();
+    // Holy Cross: ticks of 30 % of God's Wrath's hit, 4 a cast, one cross at a time (2 ticks a second).
+    let mut cross: Option<(usize, f64)> = None;
+    if let Some(oath) = &inp.oath {
+        let learned = oath.tree.nodes.iter().any(|n| format!("{}.{}", oath.tree.id, n.id) == combat::HOLY_CROSS_HOOK && oath.rank(&n.id) > 0);
+        for e in gd.hooks.get(combat::HOLY_CROSS_HOOK).into_iter().flatten().filter(|_| learned) {
+            if let Some(i) = attacks.iter().position(|a| e.attack_rows.iter().any(|r| r.eq_ignore_ascii_case(&a.id))) {
+                let tick = e.fixed_multiplier * attacks[i].hit;
+                bonuses.push(Bonus { action: i, per_use: combat::HOLY_CROSS_TICKS, cap: combat::HOLY_CROSS_TICKS_PER_SEC, value: tick });
+                cross = Some((bonuses.len() - 1, tick));
+            }
+        }
+    }
     // Rotation: the cast rates of the attacks and basic swings, and the fires each of them triggers, that
     // maximise damage within the time and the energy regeneration. Actions: the attacks, then the basic swing.
     let mut actions: Vec<Action> = attacks.iter().map(|a| Action { time: a.cast_time, cost: a.energy, value: a.hit + a.extra }).collect();
@@ -440,8 +480,16 @@ pub fn compute(gd: &GameData2, inp: &DpsInput, notes: &mut Vec<String>) -> Dps2 
             ceiling: s.ceiling_per_sec,
         })
         .collect();
-    let plan = best_rotation(&actions, &lines, d.energy_regen);
+    let plan = best_rotation(&actions, &lines, &bonuses, d.energy_regen);
     for (a, r) in attacks.iter_mut().zip(&plan.rates) {
+        // Dark Orbit: at most 3 orbits stand, each 4 s: past 0.75 casts/s the newest replace the oldest.
+        let orbits = r * combat::DARK_ORBIT_SECONDS;
+        if a.orbit > 0.0 && orbits > combat::DARK_ORBIT_MAX as f64 {
+            let cut = a.orbit * (1.0 - combat::DARK_ORBIT_MAX as f64 / orbits);
+            let boss_share = if a.extra > 0.0 { a.extra_boss / a.extra } else { 1.0 };
+            a.extra -= cut;
+            a.extra_boss -= cut * boss_share;
+        }
         a.casts_per_sec = *r;
         a.dps = r * (a.hit + a.extra);
         a.dps_boss = r * (a.hit_boss + a.extra_boss);
@@ -463,10 +511,52 @@ pub fn compute(gd: &GameData2, inp: &DpsInput, notes: &mut Vec<String>) -> Dps2 
         s.dps = fires.iter().zip(&line.fire_value).map(|(f, v)| f * v).sum();
         s.dps_boss = s.dps * unit.boss;
     }
-    let sigils: Vec<SigilDps> = sigils.into_iter().map(|(s, _)| s).collect();
+    let mut sigils: Vec<SigilDps> = sigils.into_iter().map(|(s, _)| s).collect();
+    // Sigil Surge (R-SURGE): each fire boosts the next 1 (2) attacks, basic swings included, by +25 %. The share of
+    // boosted actions is fires x attacks per fire over the actions per second, at most all of them. It is applied
+    // after the rotation, which does not chase it.
+    if inp.surge > 0 {
+        let fires: f64 = sigils.iter().map(|s| s.fires_per_sec).sum();
+        let actions: f64 = attacks.iter().map(|a| a.casts_per_sec).sum::<f64>() + basic.casts_per_sec;
+        if actions > 0.0 {
+            let share = (fires * inp.surge as f64 / actions).min(1.0);
+            let more = 1.0 + combat::SURGE_DAMAGE * share;
+            for a in attacks.iter_mut() {
+                a.dps *= more;
+                a.dps_boss *= more;
+            }
+            basic.dps *= more;
+            basic.dps_boss *= more;
+            notes.push(format!("Sigil Surge: {:.0} % of the attacks and swings follow a sigil fire (+25 %): x{more:.3} on their damage.", share * 100.0));
+        }
+    }
     // The army (DT_MinionInfo): one attack every mean AttackInterval, the player's hit x DamageScale (the
     // minion's base damage, GetMinionBaseDamage, is not traced: the player's hit inferred).
-    let minion_bonus = (1.0 + g(combat::MINION_DAMAGE_TAG)) * inp.minion_more;
+    // Summon sigils (Zelkor's mages, dragons, wolves): Warband and Warlord's Banner raise them too.
+    let summon_more = warband * inp.minion_more;
+    if summon_more != 1.0 {
+        for s in sigils.iter_mut().filter(|s| combat::SUMMON_SIGILS.contains(&s.id.as_str())) {
+            s.dps *= summon_more;
+            s.dps_boss *= summon_more;
+            notes.push(format!("{}: a summon, x{summon_more:.3} (Warband, Warlord's Banner).", s.name));
+        }
+    }
+    // Stormheart: every 5 fires a 6 s crackle, up to 6 arcs a second (as many as the enemies in reach), each 50 % of
+    // a sigil hit per ring that carries it (2 rings: the whole hit). The hit is the mean single hit of the fires.
+    let mut procs = Vec::new();
+    let rings = copies(g(combat::STORMHEART_TAG)).min(2) as f64;
+    let fires: f64 = sigils.iter().map(|s| s.fires_per_sec).sum();
+    let hits: f64 = sigils.iter().map(|s| s.fires_per_sec * s.hits_on_targets).sum();
+    if rings > 0.0 && hits > 0.0 {
+        let mean_hit = sigils.iter().map(|s| s.dps).sum::<f64>() / hits;
+        let mean_hit_boss = sigils.iter().map(|s| s.dps_boss).sum::<f64>() / hits;
+        let uptime = (fires / combat::STORMHEART_FIRES * combat::STORMHEART_SECONDS).min(1.0);
+        let arcs = combat::STORMHEART_ARCS.min(inp.targets.max(1.0)) * uptime;
+        let share = combat::STORMHEART_SHARE * rings;
+        let hit = mean_hit * share;
+        notes.push(format!("Stormheart: crackling {:.0} % of the time, {arcs:.2} arcs/s of {:.0} % of a sigil hit.", uptime * 100.0, share * 100.0));
+        procs.push(MinionDps { row: "Stormheart".into(), count: rings as i64, damage_scale: share, attacks_per_sec: arcs, hit, dps: arcs * hit, dps_boss: arcs * mean_hit_boss * share });
+    }
     let minions: Vec<MinionDps> = inp
         .army
         .iter()
@@ -476,10 +566,31 @@ pub fn compute(gd: &GameData2, inp: &DpsInput, notes: &mut Vec<String>) -> Dps2 
             MinionDps { row: m.row.clone(), count: m.count, damage_scale: m.damage_scale, attacks_per_sec: m.attacks_per_sec, hit, dps, dps_boss: dps * boss }
         })
         .collect();
-    let total = attacks.iter().map(|a| a.dps).sum::<f64>() + basic.dps + sigils.iter().map(|s| s.dps).sum::<f64>() + minions.iter().map(|m| m.dps).sum::<f64>();
-    let total_boss = attacks.iter().map(|a| a.dps_boss).sum::<f64>() + basic.dps_boss + sigils.iter().map(|s| s.dps_boss).sum::<f64>() + minions.iter().map(|m| m.dps_boss).sum::<f64>();
+    let mut minions = minions;
+    if let Some((b, tick)) = cross {
+        let ticks = plan.bonus[b];
+        let i = bonuses[b].action;
+        let a = &mut attacks[i];
+        let v = ticks * tick;
+        a.dps += v;
+        a.dps_boss += v * boss;
+        if a.casts_per_sec > 0.0 {
+            a.extra += v / a.casts_per_sec;
+            a.extra_boss += v * boss / a.casts_per_sec;
+        }
+        notes.push(format!("Holy Cross: {ticks:.2} ticks/s of 30 % of {}'s hit (one cross at a time).", a.name));
+    }
+    for (s, stays) in summons.iter().zip(&plan.bonus) {
+        let a = &attacks[s.attack];
+        let standing = (stays * s.seconds).min(s.max);
+        let dps = standing * s.attacks_per_sec * s.hit;
+        notes.push(format!("{} ({}): {standing:.2} standing from {:.2} casts/s of {} ({} s each, {} at most).", s.row, s.node, a.casts_per_sec, a.name, s.seconds, s.max));
+        minions.push(MinionDps { row: format!("{} ({})", s.row, s.node), count: standing.round() as i64, damage_scale: s.damage_scale, attacks_per_sec: s.attacks_per_sec, hit: s.hit, dps, dps_boss: dps * boss });
+    }
+    let total = attacks.iter().map(|a| a.dps).sum::<f64>() + basic.dps + sigils.iter().map(|s| s.dps).sum::<f64>() + minions.iter().chain(&procs).map(|m| m.dps).sum::<f64>();
+    let total_boss = attacks.iter().map(|a| a.dps_boss).sum::<f64>() + basic.dps_boss + sigils.iter().map(|s| s.dps_boss).sum::<f64>() + minions.iter().chain(&procs).map(|m| m.dps_boss).sum::<f64>();
     let busy: f64 = attacks.iter().map(|a| a.casts_per_sec * a.cast_time).sum();
-    Dps2 { attacks, basic, sigils, minions, player_hit, attack_time_share: busy, basic_share: basic_rate * swing, total, total_boss }
+    Dps2 { attacks, basic, sigils, minions, procs, player_hit, attack_time_share: busy, basic_share: basic_rate * swing, total, total_boss }
 }
 
 /// Heavy Hand Pact (`SecondaryBuild.DoubleEnergyMoreDamage`, 0x4c4d770): the secondary attack's base damage
@@ -494,7 +605,8 @@ pub(super) fn copies(x: f64) -> i32 {
 // Sigil charge and fire rules of the game code (research/patch-27085696/CHARGE-27112094.md, RVAs of build 27136414).
 /// Charge of a basic swing to each sigil (lambda 0x4c3f240).
 const BASIC_CHARGE: f64 = 0.5;
-/// Charge of an attack to its own line's sigil, x its AttackChargeScale (`DRBalanceSigils`, 1 when absent).
+/// Charge of an attack to its own line's sigil, x its AttackChargeScale (`DRBalanceSigils`, 1 when absent), or x
+/// `ChargePerAttackSecond` x its seconds since 27444596 (`SigilBalance::attack_charge`).
 const LINKED_CHARGE: f64 = 1.0;
 /// Share of an attack's charge the other sigil gets, per Oath Mastery level (0x4c3ed50), capped at 1. Build
 /// 27229859 reads it from `DRBalanceMastery.CrossChargePerMasteryLevel` (0.000625).
@@ -557,11 +669,21 @@ struct SigilLine {
     ceiling: Option<f64>,
 }
 
-/// Uses per second of each action, and per sigil the fires per second each action triggers.
+/// Something an action brings at most once per use, with a ceiling per second: a summoned minion's stay (Ossuary:
+/// one brute per Echoed Torment cast, 4 at most for 10 s, so 0.4 stays a second). Value: damage of one.
+struct Bonus {
+    action: usize,
+    per_use: f64,
+    cap: f64,
+    value: f64,
+}
+
+/// Uses per second of each action, per sigil the fires per second each action triggers, and the bonuses per second.
 #[derive(Debug)]
 struct Plan {
     rates: Vec<f64>,
     fires: Vec<Vec<f64>>,
+    bonus: Vec<f64>,
 }
 
 /// The rotation that deals the most damage, as a linear programme. The last action is the basic swing.
@@ -570,9 +692,10 @@ struct Plan {
 /// the charge. Variables: the rate r of each action, and per sigil the fires F triggered by each action.
 /// Constraints: time sum(r t) <= 1, energy sum(r c) <= regen, and per sigil: needed x sum(F) <= sum(r x charge),
 /// F(a) <= r(a) when a charges it (0 otherwise), sum(F) <= ceiling. Damage: sum(r x value) + sum(F x fire value).
-fn best_rotation(actions: &[Action], sigils: &[SigilLine], regen: f64) -> Plan {
+fn best_rotation(actions: &[Action], sigils: &[SigilLine], bonuses: &[Bonus], regen: f64) -> Plan {
     let n = actions.len();
-    let width = n + n * sigils.len();
+    let first_bonus = n + n * sigils.len();
+    let width = first_bonus + bonuses.len();
     let mut rows: Vec<(Vec<f64>, f64)> = vec![(actions.iter().map(|a| a.time).collect(), 1.0), (actions.iter().map(|a| a.cost).collect(), regen.max(0.0))];
     let mut c: Vec<f64> = actions.iter().map(|a| a.value).collect();
     for (k, s) in sigils.iter().enumerate() {
@@ -598,11 +721,26 @@ fn best_rotation(actions: &[Action], sigils: &[SigilLine], regen: f64) -> Plan {
         }
         c.extend(&s.fire_value);
     }
+    // Bonus b: u <= per_use x r(action), u <= cap.
+    for (b, bonus) in bonuses.iter().enumerate() {
+        let mut per = vec![0.0; width];
+        per[first_bonus + b] = 1.0;
+        per[bonus.action] = -bonus.per_use;
+        rows.push((per, 0.0));
+        let mut cap = vec![0.0; width];
+        cap[first_bonus + b] = 1.0;
+        rows.push((cap, bonus.cap.max(0.0)));
+        c.push(bonus.value);
+    }
     for (r, _) in &mut rows {
         r.resize(width, 0.0);
     }
     let x = maximize(&c, &rows);
-    Plan { rates: x[..n].to_vec(), fires: (0..sigils.len()).map(|k| x[n + n * k..n + n * (k + 1)].to_vec()).collect() }
+    Plan {
+        rates: x[..n].to_vec(),
+        fires: (0..sigils.len()).map(|k| x[n + n * k..n + n * (k + 1)].to_vec()).collect(),
+        bonus: x[first_bonus..].to_vec(),
+    }
 }
 
 /// Maximises c.x under rows (a, b): a.x <= b, x >= 0, every b >= 0 (so x = 0 is feasible): a dense tableau
@@ -664,6 +802,59 @@ fn maximize(c: &[f64], rows: &[(Vec<f64>, f64)]) -> Vec<f64> {
     x
 }
 
+/// A minion an oath hook summons when an attack ends (`SummonMinion` on `AttackEnded`; Ossuary: a Skeleton Brute out
+/// of each Echoed Torment pillar). One per cast of the attack x chance / every (one pillar a cast, inferred), each
+/// standing the hook's `Seconds`, at most `MaxActive` at once; an attack every mean AttackInterval of its
+/// DT_MinionInfo row. A blow is the player's hit x DamageScale like the army, except Ossuary's: 30 % of the primary
+/// attack's hit. Both take the minion bonuses (Warband, Warlord's Banner).
+struct Summon {
+    attack: usize,
+    row: String,
+    node: String,
+    per_cast: f64,
+    seconds: f64,
+    max: f64,
+    attacks_per_sec: f64,
+    hit: f64,
+    damage_scale: f64,
+}
+
+fn summons(gd: &GameData2, inp: &DpsInput, attacks: &[AttackDps2], player_hit: f64, minion_bonus: f64) -> Vec<Summon> {
+    let mut out = Vec::new();
+    let Some(oath) = &inp.oath else { return out };
+    for n in &oath.tree.nodes {
+        if oath.rank(&n.id) <= 0 {
+            continue;
+        }
+        let key = format!("{}.{}", oath.tree.id, n.id);
+        for e in gd.hooks.get(&key).into_iter().flatten() {
+            if e.verb != "SummonMinion" || e.trigger != "AttackEnded" {
+                continue;
+            }
+            let Some(attack) = attacks.iter().position(|a| e.attack_rows.iter().any(|r| r.eq_ignore_ascii_case(&a.id))) else { continue };
+            let Some(m) = gd.minions.iter().find(|m| m.row.eq_ignore_ascii_case(&e.minion_row)) else { continue };
+            let mean = (m.interval.0 + m.interval.1) / 2.0;
+            let hit = if key == combat::OSSUARY_HOOK {
+                attacks.iter().find(|x| x.slot.eq_ignore_ascii_case("primary")).map_or(0.0, |p| p.hit) * combat::OSSUARY_PRIMARY_SHARE
+            } else {
+                player_hit * m.damage_scale * e.damage_scale.max(0.0)
+            } * minion_bonus;
+            out.push(Summon {
+                attack,
+                row: m.row.clone(),
+                node: n.id.clone(),
+                per_cast: e.chance.clamp(0.0, 1.0) / e.every as f64,
+                seconds: e.seconds,
+                max: if e.max_active > 0 { e.max_active as f64 } else { f64::INFINITY },
+                attacks_per_sec: if mean > 0.0 { 1.0 / mean } else { 0.0 },
+                hit,
+                damage_scale: m.damage_scale,
+            });
+        }
+    }
+    out
+}
+
 /// Damage per cast of `attack` from the oath's hooks (DT_SubClassHooks_*) that spawn attacks: a fixed multiplier
 /// of the player's hit, or a damage scale of the attack's hit, x chance / every.
 fn hook_damage(gd: &GameData2, oath: &OathView, attack: &str, player_hit: f64, attack_hit: f64) -> f64 {
@@ -674,10 +865,16 @@ fn hook_damage(gd: &GameData2, oath: &OathView, attack: &str, player_hit: f64, a
             continue;
         }
         for e in gd.hooks.get(&format!("{}.{}", oath.tree.id, n.id)).into_iter().flatten() {
+            if [combat::DARK_ORBIT_HOOK, combat::HOLY_CROSS_HOOK].contains(&format!("{}.{}", oath.tree.id, n.id).as_str()) {
+                continue;
+            }
             if e.verb != "SpawnAttack" || !matches!(e.trigger.as_str(), "CastStarted" | "CastStrike" | "CastHit") || !e.attack_rows.iter().any(|a| a == attack) {
                 continue;
             }
-            let per = if e.fixed_multiplier > 0.0 { e.fixed_multiplier * player_hit } else { e.damage_scale * attack_hit };
+            // 13 December patch: "Eleven oath nodes now deal the share of an attack their text names ... Before, they
+            // dealt that share of your bare damage": the fixed multiplier now applies to the attack's hit.
+            let _ = player_hit;
+            let per = if e.fixed_multiplier > 0.0 { e.fixed_multiplier * attack_hit } else { e.damage_scale * attack_hit };
             out += per * e.chance.clamp(0.0, 1.0) / e.every as f64;
         }
     }
@@ -794,14 +991,14 @@ mod tests {
     fn cheap_strong_attack_fills_the_time() {
         // 4443 per 0.885 s for 8 energy beats 1209 per 0.31 s; 30 energy/s pays for casting it all the time.
         let actions = attack_and_swing(4443.0);
-        let p = best_rotation(&actions, &[], 30.0);
+        let p = best_rotation(&actions, &[], &[], 30.0);
         assert!((p.rates[0] - 1.0 / 0.885).abs() < 1e-9 && p.rates[1].abs() < 1e-12, "{p:?}");
     }
 
     #[test]
     fn energy_caps_the_attack_and_swings_fill_the_rest() {
         let actions = attack_and_swing(4443.0);
-        let p = best_rotation(&actions, &[], 2.0);
+        let p = best_rotation(&actions, &[], &[], 2.0);
         assert!((p.rates[0] - 0.25).abs() < 1e-9, "{p:?}");
         assert!((time_share(&actions, &p.rates) - 1.0).abs() < 1e-9 && p.rates[1] > 0.0, "{p:?}");
     }
@@ -810,7 +1007,7 @@ mod tests {
     fn basic_swings_alone_fire_the_sigil_as_their_charge_allows() {
         let actions = [Action { time: 0.31, cost: 0.0, value: 1209.0 }];
         let sigil = SigilLine { needed: 6.0, charges: vec![BASIC_CHARGE], fire_value: vec![20_000.0], ceiling: None };
-        let p = best_rotation(&actions, &[sigil], 0.0);
+        let p = best_rotation(&actions, &[sigil], &[], 0.0);
         assert!((p.rates[0] - 1.0 / 0.31).abs() < 1e-9, "{p:?}");
         assert!((p.fires[0][0] - p.rates[0] * BASIC_CHARGE / 6.0).abs() < 1e-9, "{p:?}");
     }
@@ -820,13 +1017,13 @@ mod tests {
         // Swings bring charge cheaply; the attack's fires carry its (multiplier - 1) inside Skill.
         let actions = attack_and_swing(4443.0);
         let sigils = [SigilLine { needed: 6.0, charges: vec![1.0, 0.5], fire_value: vec![60_000.0, 20_000.0], ceiling: None }];
-        let p = best_rotation(&actions, &sigils, 30.0);
+        let p = best_rotation(&actions, &sigils, &[], 30.0);
         assert!(p.fires[0][0] > 0.0 && p.rates[1] > 0.0, "{p:?}");
         // A fire needs the charge and a charging cast to trigger it.
         let charged = p.rates[0] * 1.0 + p.rates[1] * 0.5;
         assert!(6.0 * (p.fires[0][0] + p.fires[0][1]) <= charged + 1e-9 && p.fires[0][0] <= p.rates[0] + 1e-9, "{p:?}");
         let swing_line = [SigilLine { charges: vec![0.5], fire_value: vec![20_000.0], ..sigils[0].clone() }];
-        let swings_only = best_rotation(&actions[1..], &swing_line, 30.0);
+        let swings_only = best_rotation(&actions[1..], &swing_line, &[], 30.0);
         assert!(value(&actions, &sigils, &p) > value(&actions[1..], &swing_line, &swings_only), "{p:?}");
     }
 
@@ -834,19 +1031,30 @@ mod tests {
     fn an_action_that_does_not_charge_cannot_fire() {
         let actions = attack_and_swing(4443.0);
         let sigils = [SigilLine { needed: 5.0, charges: vec![0.0, 0.5], fire_value: vec![1e9, 20_000.0], ceiling: None }];
-        let p = best_rotation(&actions, &sigils, 30.0);
+        let p = best_rotation(&actions, &sigils, &[], 30.0);
         assert!(p.fires[0][0] == 0.0, "{p:?}");
     }
 
     #[test]
     fn the_fire_ceiling_caps_the_fires() {
         let actions = [Action { time: 0.1, cost: 0.0, value: 1.0 }];
-        let p = best_rotation(&actions, &[SigilLine { needed: 2.0, charges: vec![1.0], fire_value: vec![50_000.0], ceiling: Some(4.0 / FIRE_CEILING_WINDOW_SECONDS) }], 0.0);
+        let p = best_rotation(&actions, &[SigilLine { needed: 2.0, charges: vec![1.0], fire_value: vec![50_000.0], ceiling: Some(4.0 / FIRE_CEILING_WINDOW_SECONDS) }], &[], 0.0);
         assert!((p.fires[0][0] - 2.0).abs() < 1e-9, "{p:?}");
     }
 
     #[test]
     fn charges_needed_come_from_the_code_table() {
         assert_eq!((charges_needed("CarnageOfFire"), charges_needed("StaticCharge"), charges_needed("Unknown")), (6.0, 2.0, CHARGES_NEEDED_DEFAULT));
+    }
+
+    #[test]
+    fn summon_stays_are_capped() {
+        // Two attacks of 1 s; B summons a minion worth 1000 a stay, 0.4 stays a second at most (4 for 10 s).
+        let actions = [Action { time: 1.0, cost: 0.0, value: 300.0 }, Action { time: 1.0, cost: 0.0, value: 100.0 }];
+        let bonus = [Bonus { action: 1, per_use: 1.0, cap: 0.4, value: 1000.0 }];
+        let p = best_rotation(&actions, &[], &bonus, 30.0);
+        // B only up to the cap, A for the rest of the time.
+        assert!((p.rates[1] - 0.4).abs() < 1e-6 && (p.rates[0] - 0.6).abs() < 1e-6, "{p:?}");
+        assert!((p.bonus[0] - 0.4).abs() < 1e-6);
     }
 }

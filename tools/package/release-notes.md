@@ -1,35 +1,31 @@
-## 0.3.6: hits per sigil fire, minions, runes, Runeforge Move
+## 0.3.7: the December patches (10 to 15 December)
 
-Season 0 engine (game builds 27085696 and later, tested up to 27286037, the 10 December patch). Still a work in
-progress.
+Season 0 engine, tested up to game build 27444596 (the 15 December patch). Still a work in progress.
+
+**Sigil charge follows the 15 December patch**
+
+- An attack now charges its sigil by the time it takes: 1.36 charge per second of attack, read from the game.
+  A slow attack charges as much per second as a fast one, and attack speed no longer makes sigils fire faster.
+  The rotation now favours the attack with the most damage per second. A basic swing still gives 0.5 to each sigil.
 
 **DPS: new sources counted**
 
-- **Sigil volleys.** A sigil fire was counted as one hit. The planner now reads each sigil's real number of hits
-  from its sigil tree, and adds the answers you picked (ranks from your save). Area sigils hit every enemy in range:
-  set the number of enemies in "Situation".
-- **Necromancer army.** The minions of your oath attacks, from the game's minion groups, with their attack interval
-  and damage share. A minion's base damage is not known yet: the planner uses your hit.
-- **Runes.** Common rune words, Ancestral and Forgefather lines, and the oathwords that change sigil charge
-  (Rapid Rite, Thane's Verdict, Anvil Cadence, Brawler's Due, Steady Aim, Hale Oath).
-- **Monograms and cards.** Bloodlust and Life stacks at full in combat, Runelight, Crimson Thirst, Unbroken
-  (R-PRISTINE, off with "low health") and Warlord's Banner.
+- **Sigil Surge** card: +25 % to the attack after a sigil fire.
+- **Ossuary** (Bonecaller): one Skeleton Brute per Echoed Torment cast, 10 s, 4 at most, blows of 30 % of the
+  primary attack's hit. The rotation counts them, within their limit.
+- **Dark Orbit** (Dark Mage): motes at 25 % of Discharge's hit.
+- **Holy Cross** (Templar): ticks at 30 % of God's Wrath's hit.
+- **Unbroken** +20 % a copy, **Warband** +40 % to minions and summons, **Warlord's Banner** on summoning sigils,
+  **Stormheart** arcs.
+- Oath nodes with a fixed share now use the hit of the attack their text names (13 December patch).
 
-**Inventory**
+Not counted yet: Blood Furnace, Enlightenment (Zen Master), weapon attack projectiles and ticks, minion buffs,
+Element and Deep rune words. The app lists them in its notes.
 
-- **Filter** by equipment type (Scythe, Body, Bracers…) and by stats, across the bag and every stash. The stat list
-  follows the checked types and gives the number of items for each stat.
-- **Runeforge Move.** The game does not say which lines can move, so the planner shows it:
-  - only 7 flat stats move: Damage, Armor, Max Health, Max Energy, Health Regeneration, Energy Regeneration,
-    Life Steal (no %, chance, crit or multiplier);
-  - "Move" lists the Unique and Flawless donors, best first. A dot on each item gives how many of its lines can move.
-    Gold means a lucky or exceptional line, and ★ marks the best donor;
-  - the legendary targets show the cost of their next move in Ancestral runes (before the forge's discount).
+The game's new "Damage by source" list can be compared with the planner's numbers.
 
-Not counted yet: weapon attack projectiles and ticks, minion buffs, Element and Deep rune words, sigil answers that
-depend on kills, dashes or health. The app lists them in its notes.
-
-**After installing:** if the game was updated, open "Game data" and extract again.
+**After installing:** the game was updated, so open "Game data" and extract again. If the extraction asks for new
+mappings, follow the steps on that screen.
 
 ## Install (Windows 10/11)
 

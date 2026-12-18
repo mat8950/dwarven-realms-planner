@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use super::data::{GameData2, SigilTreeRow};
+use super::dps::OathView;
 use super::save::SigilTreeState;
 
 /// How a sigil's hits meet a pack: `Area` hits every enemy in its reach with each hit, `Spread` shares its hits
@@ -276,6 +277,60 @@ pub const MORE_LIFE_PER_50: f64 = 0.0005;
 /// alive, they and your Dragonling deal +15% damage ... With all 4: 2 minions are enough."
 pub const PRISTINE_DAMAGE: f64 = 0.20;
 pub const BANNER_DAMAGE: f64 = 0.15;
+/// Sigils whose fires are summons (13 December patch: "Warband now raises your summons too: the storm wolves and bat,
+/// Dragon Flame's dragon, the Electric Dragons, Zelkor's mages ... and Warlord's Banner raises your summons' hits
+/// too"). Warband and the Banner multiply their damage like the minions'.
+pub const SUMMON_SIGILS: [&str; 4] = ["FerocityOfWolves", "DragonFlame", "ElectricDragons", "DelusionOfZelkors"];
+/// Warband monogram: "Your minions and summons deal +40% damage."
+pub const WARBAND_TAG: &str = "EasyRPG.Items.Modifiers.Warband";
+pub const WARBAND_DAMAGE: f64 = 0.40;
+/// Stormheart monogram (rings): "Every 5 sigils you fire, you crackle for 6 seconds, arcing to up to 6 nearby enemies
+/// a second for 50% of the hit of the fifth sigil, in its element"; 13 December patch: "for each ring you wear (two
+/// rings: the full hit)".
+pub const STORMHEART_TAG: &str = "EasyRPG.Items.Modifiers.Stormheart";
+pub const STORMHEART_FIRES: f64 = 5.0;
+pub const STORMHEART_SECONDS: f64 = 6.0;
+pub const STORMHEART_ARCS: f64 = 6.0;
+pub const STORMHEART_SHARE: f64 = 0.5;
+/// R-SURGE (Sigil Surge): "When one of your sigils fires, your next attack deals +25% damage. With all 4: your next
+/// two attacks." Since the 10 December patch (build 27286037) the primary and secondary attacks take it too, not only
+/// the basic swing.
+pub const SURGE_DAMAGE: f64 = 0.25;
+/// Ossuary (scythe-bonecaller capstone, DT_SubclassTrees): "a Skeleton Brute climbs out and fights beside you for 10
+/// seconds, its blows 30% of your primary attack's hit". The 10 December patch notes: "Ossuary ... now hit for what
+/// their texts say". The hook row gives the brute, the 10 s and the 4 at most; the 30 % is the text's.
+pub const OSSUARY_HOOK: &str = "scythe-bonecaller.cap";
+pub const OSSUARY_PRIMARY_SHARE: f64 = 0.30;
+
+/// Dark Orbit (magery-dark-mage.n2, DT_SubClassHooks_Magery note): "each Discharge that hits sends 2 dark motes
+/// circling you for 4 s; a mote hits the enemies it touches for a 0.25 damage multiplier every 0.5 s; at most 6 motes
+/// (3 orbits)". The 11 December patch notes: "Dark Orbit's motes now hit for 25% of Discharge's damage, as the node
+/// says". A cast's motes: 2 x (4 / 0.5) touches x 0.25 x Discharge's hit, one enemy touched per tick (inferred).
+pub const DARK_ORBIT_HOOK: &str = "magery-dark-mage.n2";
+/// Holy Cross (axe-templar.n4, DT_SubClassHooks_Axe note): "Gods Wrath leaves a cross of light on its slam's spot for
+/// 2 s; enemies on a beam take a 0.3 damage multiplier every 0.5 s. One cross at a time." 15 December patch notes:
+/// "Holy Cross now deals 30% of God's Wrath's hit, as its text says". Counted as ticks: 4 a cast, 2 a second at most.
+pub const HOLY_CROSS_HOOK: &str = "axe-templar.n4";
+pub const HOLY_CROSS_TICKS: f64 = 4.0;
+pub const HOLY_CROSS_TICKS_PER_SEC: f64 = 2.0;
+pub const DARK_ORBIT_MOTES: f64 = 2.0;
+pub const DARK_ORBIT_SECONDS: f64 = 4.0;
+pub const DARK_ORBIT_TICK: f64 = 0.5;
+pub const DARK_ORBIT_SHARE: f64 = 0.25;
+pub const DARK_ORBIT_MAX: i64 = 3;
+
+/// Damage of Dark Orbit's motes per cast of `attack` (the hook's attack row), before the 3-orbit cap.
+pub fn dark_orbit(gd: &GameData2, oath: &OathView, attack: &str, attack_hit: f64) -> f64 {
+    let Some(n) = oath.tree.nodes.iter().find(|n| format!("{}.{}", oath.tree.id, n.id) == DARK_ORBIT_HOOK) else { return 0.0 };
+    if oath.rank(&n.id) <= 0 {
+        return 0.0;
+    }
+    let fires = gd.hooks.get(DARK_ORBIT_HOOK).into_iter().flatten().any(|e| e.attack_rows.iter().any(|a| a.eq_ignore_ascii_case(attack)));
+    if !fires {
+        return 0.0;
+    }
+    DARK_ORBIT_MOTES * (DARK_ORBIT_SECONDS / DARK_ORBIT_TICK) * DARK_ORBIT_SHARE * attack_hit
+}
 /// `Abilities.SummonMinion.DamageMultiplier` ("Summoned Minion damage bonus").
 pub const MINION_DAMAGE_TAG: &str = "EasyRPG.Attributes.Abilities.SummonMinion.DamageMultiplier";
 

@@ -35,7 +35,7 @@ The [releases](https://github.com/mat8950/dwarven-realms-planner/releases) have 
 |---|---|
 | Windows 10/11 (x64) | `-setup.exe` (one file: it installs the app, then the app updates itself) |
 | Linux (x64) | `.deb` (Debian, Ubuntu), `.rpm` (Fedora, openSUSE) or `.AppImage` (any distribution) |
-| macOS 11+ (Apple Silicon) | `.dmg` |
+| macOS | no installer (no Mac to build it): build it from source |
 
 ### Transparency: the code is open, build it yourself if you prefer
 
@@ -60,15 +60,13 @@ and the Oodle library when you ask for them on the "Game data" screen (both chec
 The installers are not signed:
 
 - Windows: SmartScreen asks for confirmation. Click "More info", then "Run anyway".
-- macOS: the first time, open the app with right-click > Open. Or run
-  `xattr -dr com.apple.quarantine "/Applications/Dwarven Realms Planner.app"`.
 
 ### Updates
 
 From version 0.2.1, the app looks for a newer release a few seconds after it starts, then every 6 hours. When one
 exists, an "Update" button appears in the top bar:
 
-- the Windows setup, the Linux AppImage and the macOS app download it, install it and restart;
+- the Windows setup and the Linux AppImage download it, install it and restart;
 - the .deb and .rpm packages cannot update themselves: the button opens the download page.
 
 Older test versions (0.1.x, 0.2.0, and any Windows zip) have no updater: install the `-setup.exe` once. The app's
@@ -155,14 +153,12 @@ Actions, then sent to GitHub:
    read it to find updates.
 6. With `--publish`, the release becomes the latest one. Without it, the release stays a draft to check.
 
-Other options:
-- `--skip-build` uploads what `target/windows` and `target/linux` already hold.
-- `--macos` also builds macOS. A Mac is needed, so this build runs on GitHub (`.github/workflows/release.yml`, on
-  the macOS arm64 runner). `release.sh` waits for it before it writes `latest.json`.
+Other option: `--skip-build` uploads what `target/windows` and `target/linux` already hold.
 
-**Updater key**: every bundle is signed with the project's updater key. Locally it is read from
-`~/.tauri/dr-planner.key` and `~/.tauri/dr-planner.password`. On GitHub it is read from the repository secrets
-`TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, which must hold the same key and password.
+No GitHub workflow builds the installers, and there is no macOS build (it needs a Mac).
+
+**Updater key**: every bundle is signed with the project's updater key, read from `~/.tauri/dr-planner.key` and
+`~/.tauri/dr-planner.password`.
 
 `.github/workflows/ci.yml` checks every push: UI types (`npm run check`), translations (`tests/i18n-check.mjs`),
 UI build and `cargo test --workspace`.

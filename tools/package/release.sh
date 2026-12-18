@@ -5,7 +5,6 @@
 #   tools/package/release.sh --publish   the same, then publish it: the installed apps offer the update
 # Options:
 #   --skip-build   upload what target/windows and target/linux already hold for this version
-#   --macos        also build macOS on GitHub (no Mac here; needs the repository's signing secrets) and wait for it
 #
 # Steps:
 #   1. the version of tauri.conf.json, Cargo.toml and package.json must agree; the tree must be committed;
@@ -18,12 +17,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-publish=0 build=1 macos=0
+publish=0 build=1
 for a in "$@"; do
   case "$a" in
     --publish) publish=1 ;;
     --skip-build) build=0 ;;
-    --macos) macos=1 ;;
     *) echo "unknown option $a" >&2; exit 1 ;;
   esac
 done
@@ -62,14 +60,6 @@ if gh release view "$tag" >/dev/null 2>&1; then
 else
   gh release create "$tag" "${files[@]}" --draft --target "$head" \
     --title "Dwarven Realms Planner $tag" --notes-file tools/package/release-notes.md
-fi
-
-if [ $macos = 1 ]; then
-  echo "== macOS (GitHub Actions)"
-  gh workflow run release.yml -f platform=macos -f tag="$tag"
-  sleep 10
-  run=$(gh run list --workflow release.yml -L 1 --json databaseId -q '.[0].databaseId')
-  gh run watch "$run" --exit-status
 fi
 
 echo "== latest.json"

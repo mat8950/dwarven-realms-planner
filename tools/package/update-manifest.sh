@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Writes the updater manifest (latest.json) of a GitHub release from the signed bundles it holds, and attaches it.
 #   tools/package/update-manifest.sh v0.3.0
-# Run it once every system's files are in the release (Windows from release-windows.sh, Linux and macOS from the
-# release workflow): the installed apps read the latest release's latest.json to find updates.
+# Run it once every system's files are in the release (Windows from release-windows.sh, Linux from build-linux.sh):
+# the installed apps read the latest release's latest.json to find updates.
 # Platforms: windows-x86_64 (the NSIS setup), linux-x86_64 (the AppImage), darwin-aarch64 (the .app.tar.gz).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
